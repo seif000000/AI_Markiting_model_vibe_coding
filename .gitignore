@@ -68,3 +68,12 @@ backend/venv/
 *.njsproj
 *.sln
 *.swp
+
+# Secrets & SQLite DB
+.env
+backend/.env
+*.db
+
+# Media output directories (generated files)
+backend/static/audio/
+backend/static/videos/

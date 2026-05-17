@@ -126,10 +126,10 @@ def get_available_voices():
     """
     voices = [
         # ElevenLabs Premium Human Voices
-        {"id": "pNInz6obpgHsBsBiWgGQ", "name": "آدم (Adam - Premium)", "lang": "بشري فائق الواقعية (العربية/المصرية)", "gender": "ذكر", "dialect": "Premium Human Voice"},
-        {"id": "21m00Tcm4TlvDq8ikWAM", "name": "راشيل (Rachel - Premium)", "lang": "بشري فائق الواقعية (العربية/المصرية)", "gender": "أنثى", "dialect": "Premium Human Voice"},
-        {"id": "EXAVITQu4vr4xnSDxMaL", "name": "بيلا (Bella - Premium)", "lang": "بشري فائق الواقعية (العربية/المصرية)", "gender": "أنثى", "dialect": "Premium Human Voice"},
-        {"id": "ErXwobaYiN019PkySvjV", "name": "أنتوني (Antoni - Premium)", "lang": "بشري فائق الواقعية (العربية/المصرية)", "gender": "ذكر", "dialect": "Premium Human Voice"},
+        {"id": "pNInz6obpgDQGcFmaJgB", "name": "آدم (Adam - Premium)", "lang": "بشري فائق الواقعية (العربية/المصرية)", "gender": "ذكر", "dialect": "Premium Human Voice"},
+        {"id": "hpp4J3VqNfWAUOO0d1Us", "name": "بيلا (Bella - Premium)", "lang": "بشري فائق الواقعية (العربية/المصرية)", "gender": "أنثى", "dialect": "Premium Human Voice"},
+        {"id": "TX3LPaxmHKxFdv7VOQHJ", "name": "ليام (Liam - TikTok/Shorts Creator)", "lang": "بشري فائق الواقعية (العربية/المصرية)", "gender": "ذكر", "dialect": "Premium Human Voice"},
+        {"id": "cgSgspJ2msm6clMCkdW9", "name": "جيسيكا (Jessica - Playful)", "lang": "بشري فائق الواقعية (العربية/المصرية)", "gender": "أنثى", "dialect": "Premium Human Voice"},
         
         # Edge-TTS Free Dialects
         {"id": "ar-EG-ShakirNeural", "name": "شاكر (Shakir - Free)", "lang": "العربية (مصر)", "gender": "ذكر", "dialect": "Egyptian Arabic (Free)"},

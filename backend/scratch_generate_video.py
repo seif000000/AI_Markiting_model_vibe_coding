@@ -4,9 +4,9 @@ def main():
     url = "http://localhost:8000/api/video/generate"
     data = {
         "script_id": 2,
-        "voice_id": "ar-EG-SalmaNeural"
+        "voice_id": "pNInz6obpgDQGcFmaJgB"
     }
-    print("Sending request to compile video with Salma's Egyptian voice...")
+    print("Sending request to compile video with ElevenLabs Premium Human voice...")
     response = requests.post(url, data=data)
     if response.status_code == 200:
         print("Video generation SUCCESS!")
