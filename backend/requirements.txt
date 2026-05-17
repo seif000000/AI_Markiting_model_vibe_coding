@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+python-dotenv
+playwright
+requests
+beautifulsoup4
+moviepy
+openai-whisper
+google-generativeai
