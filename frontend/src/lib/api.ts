@@ -158,6 +158,37 @@ export interface VideoRecipe {
   fps: number;
 }
 
+export interface SocialPost {
+  id: string;
+  platform: string;
+  topic: string | null;
+  hook: string | null;
+  caption: string;
+  hashtags: string[];
+  cta: string | null;
+  image_prompt: string | null;
+  status: string;
+}
+
+export interface CompetitorResult {
+  provider: string | null;
+  fetched: {
+    competitor: string;
+    reachable?: boolean;
+    title?: string | null;
+    meta_description?: string | null;
+    word_count?: number;
+    schema_types?: string[];
+    error?: unknown;
+  }[];
+  analysis: {
+    competitors?: { name: string; positioning: string; content_focus: string; strength: string }[];
+    opportunities?: string[];
+    recommended_actions?: { action: string; why: string; priority: number }[];
+    summary?: string;
+  };
+}
+
 // ---------- Endpoints ----------
 export const api = {
   // auth
@@ -203,7 +234,27 @@ export const api = {
   listVideoJobs: (projectId: string) => request<VideoJob[]>(`/projects/${projectId}/video/jobs`),
   getVideoJob: (projectId: string, jobId: string) =>
     request<VideoJob>(`/projects/${projectId}/video/jobs/${jobId}`),
+
+  // social
+  generateSocial: (
+    projectId: string,
+    body: { platform: string; topic: string; tone: string; count?: number; language?: string },
+  ) => request<SocialPost[]>(`/projects/${projectId}/social/generate`, { method: "POST", body: JSON.stringify(body) }),
+  listSocialPosts: (projectId: string) => request<SocialPost[]>(`/projects/${projectId}/social/posts`),
+
+  // competitors
+  analyzeCompetitors: (projectId: string, body: { fetch_sites?: boolean; competitors?: string[] }) =>
+    request<CompetitorResult>(`/projects/${projectId}/competitors/analyze`, { method: "POST", body: JSON.stringify(body) }),
 };
+
+export const PLATFORMS = [
+  { value: "instagram", label: "Instagram" },
+  { value: "tiktok", label: "TikTok" },
+  { value: "facebook", label: "Facebook" },
+  { value: "linkedin", label: "LinkedIn" },
+  { value: "x", label: "X (Twitter)" },
+  { value: "threads", label: "Threads" },
+];
 
 export const CONTENT_TYPES = [
   { value: "article", label: "Blog Article" },

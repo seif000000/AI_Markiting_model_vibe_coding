@@ -16,9 +16,9 @@ const NAV = [
   { href: "/dashboard", label: "Projects", icon: LayoutDashboard, live: true, inProject: false },
   { href: "/dashboard", label: "SEO", icon: Search, live: false, inProject: true },
   { href: "/dashboard", label: "Content", icon: PenLine, live: false, inProject: true },
-  { href: "#social", label: "Social", icon: Share2, live: false, inProject: false },
+  { href: "/dashboard", label: "Social", icon: Share2, live: false, inProject: true },
   { href: "/dashboard", label: "Video Studio", icon: Video, live: false, inProject: true },
-  { href: "#competitors", label: "Competitors", icon: Radar, live: false, inProject: false },
+  { href: "/dashboard", label: "Competitors", icon: Radar, live: false, inProject: true },
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
