@@ -1,0 +1,71 @@
+"""Application configuration.
+
+Everything the system needs to run is env-driven and validated here, so that
+moving from SQLite to PostgreSQL, or from Gemini to a paid provider, is a matter
+of changing environment variables — never application code.
+"""
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import List, Optional
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    # ---- App ----
+    app_name: str = "AI Marketing OS"
+    environment: str = "development"
+    debug: bool = True
+    api_v1_prefix: str = "/api/v1"
+
+    # ---- Database ----
+    # Swapping to Postgres later is just: DATABASE_URL=postgresql+asyncpg://...
+    database_url: str = "sqlite+aiosqlite:///./marketing_tool.db"
+    # Dev convenience: create tables on startup. In prod use Alembic and set this False.
+    db_auto_create: bool = True
+
+    # ---- Security / Auth ----
+    secret_key: str = "CHANGE_ME_IN_ENV_super_secret_key_for_jwt_signing"
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 60
+    refresh_token_expire_days: int = 30
+
+    # ---- CORS ----
+    cors_origins: List[str] = Field(default_factory=lambda: ["http://localhost:3000", "*"])
+
+    # ---- AI Provider Gateway ----
+    # Decision (Phase 0): default to Gemini free-tier for speed today, Ollama wired
+    # and ready so the whole system can flip to fully-local anytime.
+    default_llm_provider: str = "gemini"  # "gemini" | "ollama"
+    llm_fallback_provider: Optional[str] = "ollama"
+
+    gemini_api_key: Optional[str] = None
+    gemini_model: str = "gemini-flash-latest"
+
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen2.5:7b"
+
+    # ---- Storage ----
+    storage_dir: str = "storage"
+
+    @property
+    def is_sqlite(self) -> bool:
+        return self.database_url.startswith("sqlite")
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Cached singleton — import this everywhere instead of reading env directly."""
+    return Settings()
+
+
+settings = get_settings()

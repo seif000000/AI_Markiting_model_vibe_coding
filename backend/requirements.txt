@@ -1,9 +1,33 @@
+# ── CORE (fast install — everything except heavy video/ML) ─────────
+# Web / API
 fastapi
-uvicorn
-python-dotenv
-playwright
+uvicorn[standard]
+python-multipart
+pydantic
+pydantic-settings
+email-validator
+
+# Auth / Security
+passlib            # pbkdf2_sha256 (pure-python — no native bcrypt needed)
+python-jose[cryptography]
+
+# Database (SQLite now → PostgreSQL later, no code change)
+sqlalchemy>=2.0
+alembic
+aiosqlite          # async SQLite driver
+# asyncpg          # uncomment when moving to PostgreSQL
+
+# AI Provider Gateway (Gemini + Ollama both via plain httpx REST — no heavy SDKs)
+httpx
+
+# Website analyzer (crawl + parse)
 requests
 beautifulsoup4
-moviepy
-openai-whisper
-google-generativeai
+
+# Imaging (caption frames)
+pillow
+numpy
+
+# ── Video/ML rendering deps live in requirements-media.txt ─────────
+# Install them only when you want the Video Studio to render:
+#   pip install -r requirements-media.txt

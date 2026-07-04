@@ -1,0 +1,98 @@
+@import "tailwindcss";
+
+/* ─────────────────────────────────────────────────────────
+   AI Marketing OS — dark-first design system
+   Blue-ink neutrals, cyan-blue accent, amber = human/attention.
+   ───────────────────────────────────────────────────────── */
+:root {
+  --bg: #070b14;
+  --surface: #0d1522;
+  --surface-2: #111c2e;
+  --border: #1c2942;
+  --fg: #e7edf7;
+  --fg-muted: #93a1bd;
+  --fg-faint: #5f6f8c;
+
+  --accent: #38bdf8;
+  --accent-fg: #04121f;
+  --accent-soft: #0e2a40;
+
+  --warm: #f5b544;
+  --good: #34d399;
+  --bad: #fb7185;
+  --warnc: #fbbf24;
+
+  --radius: 0.75rem;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-border: var(--border);
+  --color-fg: var(--fg);
+  --color-fg-muted: var(--fg-muted);
+  --color-fg-faint: var(--fg-faint);
+  --color-accent: var(--accent);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-soft: var(--accent-soft);
+  --color-warm: var(--warm);
+  --color-good: var(--good);
+  --color-bad: var(--bad);
+  --color-warnc: var(--warnc);
+  --font-sans: var(--font-geist-sans), system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, monospace;
+  --radius-lg: var(--radius);
+  --radius-md: calc(var(--radius) - 0.25rem);
+}
+
+* {
+  border-color: var(--border);
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  min-height: 100vh;
+}
+
+/* ambient background glow */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background:
+    radial-gradient(60% 45% at 80% -5%, rgba(56, 189, 248, 0.1), transparent 70%),
+    radial-gradient(50% 40% at 0% 100%, rgba(99, 102, 241, 0.08), transparent 70%);
+  pointer-events: none;
+}
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: #2a3b5c; }
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+@keyframes fade-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.animate-in { animation: fade-in 0.4s ease both; }
+
+@keyframes spin { to { transform: rotate(360deg); } }
+.spin { animation: spin 0.8s linear infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+}

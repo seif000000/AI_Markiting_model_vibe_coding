@@ -1,0 +1,16 @@
+Alembic migrations for AI Marketing OS.
+
+The DB URL comes from app settings (env-driven), so the same commands work on
+SQLite and PostgreSQL.
+
+  # create a new migration from model changes
+  alembic revision --autogenerate -m "describe change"
+
+  # apply migrations
+  alembic upgrade head
+
+  # roll back one step
+  alembic downgrade -1
+
+In development, DB_AUTO_CREATE=true also creates tables on startup so you can run
+without migrations. Set it to false in production and rely on Alembic.

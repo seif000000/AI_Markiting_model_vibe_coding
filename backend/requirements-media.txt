@@ -1,0 +1,10 @@
+# ── MEDIA / VIDEO (heavy — installs PyTorch via Whisper) ───────────
+# Needed only for the Video Studio (voiceover captions + MP4 render).
+# Everything else in the app runs without these.
+#
+#   pip install -r requirements-media.txt
+#
+moviepy            # video composition
+openai-whisper     # word-level caption timestamps (pulls torch ~ large)
+imageio-ffmpeg     # bundled ffmpeg fallback
+edge-tts           # free neural TTS voices (needs Python 3.10+; used by Video Studio)

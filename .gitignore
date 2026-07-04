@@ -1,79 +1,72 @@
-# Byte-compiled / optimized / DLL files
+# ─────────────────────────────────────────────────────────
+#  AI Marketing OS — .gitignore
+# ─────────────────────────────────────────────────────────
+
+# ── Secrets & environment ──────────────────────────────────
+.env
+.env.*
+!.env.example
+backend/.env
+*.pem
+*.key
+
+# ── Python ─────────────────────────────────────────────────
 __pycache__/
 *.py[cod]
 *$py.class
-
-# C extensions
 *.so
-
-# Distribution / packaging
-.Python
 build/
-develop-eggs/
 dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-share/python-wheels/
 *.egg-info/
-.installed.cfg
 *.egg
-MANIFEST
+.eggs/
 
-# Unit test / coverage reports
-htmlcov/
-.tox/
-.nox/
-.coverage
-.coverage.*
-.cache
-nosetests.xml
-coverage.xml
-*.cover
-*.py,cover
-.hypothesis/
-.pytest_cache/
-cover/
-
-# Django stuff:
-*.log
-local_settings.py
-db.sqlite3
-db.sqlite3-journal
-
-# Flask/FastAPI stuff:
-instance/
-.webassets-cache
-
-# Environments
-.venv
-env/
+# ── Virtual environments ───────────────────────────────────
+.venv/
 venv/
+env/
 ENV/
-env.bak/
-venv.bak/
 backend/venv/
 
-# PyCharm / VS Code / Editors
+# ── Databases (SQLite) ─────────────────────────────────────
+*.db
+*.sqlite3
+*.sqlite3-journal
+
+# ── Generated media & reports (runtime storage) ────────────
+backend/storage/
+storage/
+# legacy prototype output (kept out if regenerated)
+backend/static/
+
+# ── Tests / coverage / type caches ─────────────────────────
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# ── Logs ───────────────────────────────────────────────────
+*.log
+
+# ── Node / Next.js (frontend) ──────────────────────────────
+node_modules/
+frontend/.next/
+frontend/out/
+frontend/build/
+.next/
+next-env.d.ts
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# ── Editors / OS ───────────────────────────────────────────
 .idea/
 .vscode/
-*.suo
-*.ntvs*
-*.njsproj
-*.sln
 *.swp
-
-# Secrets & SQLite DB
-.env
-backend/.env
-*.db
-
-# Media output directories (generated files)
-backend/static/audio/
-backend/static/videos/
+*.suo
+.DS_Store
+Thumbs.db
