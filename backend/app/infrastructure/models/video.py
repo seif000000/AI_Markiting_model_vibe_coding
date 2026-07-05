@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from sqlalchemy import JSON, ForeignKey, String, Text
+from sqlalchemy import JSON, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -22,6 +22,10 @@ class VideoJob(UUIDPrimaryKey, Timestamps, Base):
     status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
     # pending → running → completed | failed
     error: Mapped[Optional[str]] = mapped_column(Text, default=None)
+
+    # Live render progress for the UI: 0–100 and a human-readable current step.
+    progress: Mapped[int] = mapped_column(Integer, default=0)
+    stage: Mapped[Optional[str]] = mapped_column(String(60), default=None)
 
     recipe: Mapped[dict] = mapped_column(JSON, default=dict)
     voiceover_text: Mapped[Optional[str]] = mapped_column(Text, default=None)

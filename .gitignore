@@ -23,6 +23,7 @@ dist/
 
 # ── Virtual environments ───────────────────────────────────
 .venv/
+.venv310/
 venv/
 env/
 ENV/

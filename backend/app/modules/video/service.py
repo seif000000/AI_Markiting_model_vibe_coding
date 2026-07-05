@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.errors import BadRequestError, ForbiddenError, NotFoundError
+from app.core.json_utils import extract_json
 from app.core.logging import get_logger
 from app.infrastructure.models.video import VideoJob
 from app.infrastructure.repositories.video_repo import VideoJobRepository
@@ -27,6 +28,7 @@ from app.modules.video import formats as fmt
 from app.providers.llm.gateway import get_llm_gateway
 from app.providers.speech.synthesizer import resolve_synthesizer
 from app.providers.speech.whisper_asr import WhisperTranscriber
+from app.providers.stock.pexels import PexelsProvider
 from app.providers.video.composer import MoviePyComposer
 
 logger = get_logger(__name__)
@@ -37,6 +39,15 @@ _CLEAN_SYSTEM = (
     "translate or formalize). Remove all visual cues, camera/SFX directions, "
     "labels (Hook/CTA), timestamps and actor names. Output one flowing paragraph, "
     "nothing else."
+)
+
+_BROLL_SYSTEM = (
+    "You are a video art director choosing stock b-roll. Given a voiceover script, "
+    "output ONLY a JSON array of 4-6 short ENGLISH stock-footage search phrases "
+    "(2-4 words each) that visually represent the message — concrete, filmable "
+    "scenes (people, places, actions), never abstract words. Example: "
+    '["student studying laptop","online video call teacher","happy graduate","typing on phone"]. '
+    "JSON array only, no prose."
 )
 
 
@@ -79,6 +90,8 @@ class VideoService:
             if job is None:
                 return
             job.status = "running"
+            job.stage = "Starting…"
+            job.progress = 3
             await session.commit()
             try:
                 await VideoService._execute(session, repo, job)
@@ -88,8 +101,52 @@ class VideoService:
                 job = await repo.get(job_id)
                 if job:
                     job.status = "failed"
-                    job.error = str(exc)[:1000]
+                    job.stage = "Failed"
+                    job.error = _friendly_error(exc)
                     await session.commit()
+
+    @staticmethod
+    async def _fetch_broll(voiceover_text: str, job_id: str, portrait: bool) -> list:
+        """Ask the LLM for b-roll search terms, then download one Pexels clip each."""
+        pexels = PexelsProvider()
+        if not pexels.enabled:
+            logger.info("Pexels not configured (PEXELS_API_KEY) — using colour background.")
+            return []
+        # 1) LLM → English scene queries
+        queries: list = []
+        try:
+            res = await get_llm_gateway().prompt(voiceover_text[:1500], system=_BROLL_SYSTEM, temperature=0.4)
+            parsed = extract_json(res.text, default=[])
+            queries = [str(q).strip() for q in parsed if str(q).strip()][:6]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("b-roll query generation failed: %s", exc)
+        if not queries:
+            queries = ["team working office", "happy people technology", "city lifestyle"]
+        # 2) download one clip per query (video, photo fallback)
+        broll_dir = os.path.join(settings.storage_dir, "broll")
+        os.makedirs(broll_dir, exist_ok=True)
+        paths: list = []
+        for i, q in enumerate(queries):
+            vid = await pexels.best_video(q, portrait=portrait)
+            if vid:
+                dest = os.path.join(broll_dir, f"{job_id}_{i}.mp4")
+                if await pexels.download(vid["link"], dest):
+                    paths.append(dest)
+                    continue
+            photo = await pexels.best_photo(q, portrait=portrait)
+            if photo:
+                dest = os.path.join(broll_dir, f"{job_id}_{i}.jpg")
+                if await pexels.download(photo, dest):
+                    paths.append(dest)
+        logger.info("b-roll: %d clip(s) from %d query(ies)", len(paths), len(queries))
+        return paths
+
+    @staticmethod
+    async def _progress(session, job: VideoJob, stage: str, pct: int) -> None:
+        """Persist the current step + percent so the UI's poll can render a bar."""
+        job.stage = stage
+        job.progress = max(0, min(100, pct))
+        await session.commit()
 
     @staticmethod
     async def _execute(session, repo: VideoJobRepository, job: VideoJob) -> None:
@@ -99,37 +156,61 @@ class VideoService:
         os.makedirs(audio_dir, exist_ok=True)
         os.makedirs(video_dir, exist_ok=True)
 
-        # 1) clean script (LLM) or use as-is
+        # 1) clean script (LLM) or use as-is. A transient LLM hiccup must NOT kill
+        # the render — fall back to the raw script.
         script = recipe.get("script", "")
+        voiceover_text = script
         if recipe.get("clean_script", True):
-            result = await get_llm_gateway().prompt(script, system=_CLEAN_SYSTEM, temperature=0.2)
-            voiceover_text = result.text.strip()
-        else:
-            voiceover_text = script
+            await VideoService._progress(session, job, "Cleaning script", 10)
+            try:
+                result = await get_llm_gateway().prompt(script, system=_CLEAN_SYSTEM, temperature=0.2)
+                cleaned = result.text.strip()
+                if cleaned:
+                    voiceover_text = cleaned
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("script cleanup failed (%s); using raw script", exc)
         job.voiceover_text = voiceover_text
-        await session.commit()
+        await VideoService._progress(session, job, "Script ready", 20)
 
         # 2) TTS
+        await VideoService._progress(session, job, "Generating voiceover", 30)
         voice_id = recipe.get("voice_id", "ar-EG-ShakirNeural")
         audio_path = os.path.join(audio_dir, f"voiceover_{job.id}.mp3")
         synthesizer = resolve_synthesizer(voice_id)
         await synthesizer.synthesize(voiceover_text, audio_path, voice_id)
         job.audio_url = _media_url(audio_path)
-        await session.commit()
+        await VideoService._progress(session, job, "Voiceover ready", 45)
 
-        # 3) transcribe (word timestamps)
-        transcriber = WhisperTranscriber()
-        words = transcriber.transcribe(audio_path, language=recipe.get("language", "ar"))
+        # 3) caption word-timings. Prefer edge-tts's exact WordBoundary events —
+        # they carry the REAL script words + precise timing. Whisper (a guess,
+        # weak on Arabic) is only the fallback for non-edge voices.
+        await VideoService._progress(session, job, "Preparing captions", 55)
+        edge_timings = getattr(synthesizer, "last_timings", None)
+        if edge_timings:
+            words = edge_timings  # exact script words + timing from edge-tts
+        else:
+            words = WhisperTranscriber().transcribe(audio_path, language=recipe.get("language", "ar"))
         words_data = [{"word": w.word, "start": w.start, "end": w.end} for w in words]
         job.transcript = words_data
-        await session.commit()
+        await VideoService._progress(session, job, "Captions ready", 58)
 
-        # 4) render each format
+        # 3b) fetch real b-roll (Pexels) so the video shows relevant footage, not a
+        # flat colour. Portrait footage for vertical formats. Best-effort: any
+        # failure just falls back to the colour background.
+        await VideoService._progress(session, job, "Finding visuals", 62)
+        want_portrait = any(fmt.resolve(f)[1] >= fmt.resolve(f)[0] for f in recipe.get("formats", ["9:16"]))
+        bg_clips = await VideoService._fetch_broll(voiceover_text, job.id, want_portrait)
+
+        # 4) render each format — spread 65→95% evenly across the requested formats
         cap = recipe.get("captions", {}) or {}
         composer = MoviePyComposer()
         outputs = []
         bg_color = tuple(recipe.get("background_color") or (15, 23, 42))
-        for f in recipe.get("formats", ["9:16"]):
+        format_list = recipe.get("formats", ["9:16"])
+        for idx, f in enumerate(format_list):
+            await VideoService._progress(
+                session, job, f"Rendering {f}", 65 + round(30 * idx / max(1, len(format_list)))
+            )
             size = fmt.resolve(f)
             out_path = os.path.join(video_dir, f"video_{job.id}_{f.replace(':', 'x')}.mp4")
             composer.render(
@@ -141,14 +222,37 @@ class VideoService:
                 words_per_phrase=cap.get("words_per_phrase", 3),
                 caption_style=cap.get("style", "modern_dark"),
                 captions_enabled=cap.get("enabled", True),
+                background_clips=bg_clips or None,
                 background_color=bg_color,
             )
             outputs.append({"format": f, "url": _media_url(out_path), "path": out_path})
 
         job.outputs = outputs
         job.status = "completed"
+        job.stage = "Done"
+        job.progress = 100
         await session.commit()
         logger.info("Video job %s completed: %d format(s)", job.id, len(outputs))
+
+
+def _friendly_error(exc: Exception) -> str:
+    """Turn low-level failures into something a user can act on."""
+    msg = str(exc)
+    # Python 3.9.0 has a broken typing module that crashes aiohttp/moviepy on
+    # import (TypeError: unhashable type: 'list'). Same root cause as the /docs
+    # crash. The only real fix is a newer Python.
+    if "unhashable type" in msg or ("typing" in msg and "hash" in msg):
+        return (
+            "The voiceover/render engine couldn't load on this Python build "
+            "(3.9.0 has a known typing bug). Upgrade the backend to Python 3.10+ "
+            "to enable video generation. Everything else works on 3.9."
+        )
+    if isinstance(exc, ModuleNotFoundError) or "No module named" in msg:
+        return (
+            "Video dependencies aren't installed. Run: "
+            "pip install -r requirements-media.txt (Python 3.10+)."
+        )
+    return msg[:1000]
 
 
 def _media_url(path: str) -> str:

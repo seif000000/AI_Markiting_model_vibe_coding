@@ -137,11 +137,39 @@ export function VideoTab({ project }: { project: Project }) {
 
       <div>
         {rendering && (
-          <Card className="mb-4 flex items-center gap-3 p-5">
-            <Spinner className="h-5 w-5 text-accent" />
-            <div>
-              <p className="text-sm font-medium">Rendering your video…</p>
-              <p className="text-xs text-fg-muted">Voiceover → captions → {formats.join(", ")} — this can take a minute.</p>
+          <Card className="mb-4 p-5">
+            <div className="mb-3 flex items-center gap-3">
+              <Spinner className="h-5 w-5 text-accent" />
+              <div className="flex-1">
+                <p className="text-sm font-medium">
+                  {job?.stage || "Rendering your video…"}
+                </p>
+                <p className="text-xs text-fg-muted">
+                  Script → voiceover → captions → {formats.join(", ")}
+                </p>
+              </div>
+              <span className="text-sm font-semibold tabular-nums text-accent">
+                {Math.round(job?.progress ?? 0)}%
+              </span>
+            </div>
+            {/* progress track */}
+            <div className="h-2 w-full overflow-hidden rounded-full bg-surface-2">
+              <div
+                className="h-full rounded-full bg-accent transition-all duration-500 ease-out"
+                style={{ width: `${Math.max(4, Math.round(job?.progress ?? 0))}%` }}
+              />
+            </div>
+            {/* stage checklist */}
+            <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-fg-faint">
+              {["Script", "Voiceover", "Captions", "Render"].map((label, i) => {
+                const thresholds = [20, 45, 60, 100];
+                const done = (job?.progress ?? 0) >= thresholds[i];
+                return (
+                  <span key={label} className={done ? "text-accent" : ""}>
+                    {done ? "✓" : "○"} {label}
+                  </span>
+                );
+              })}
             </div>
           </Card>
         )}

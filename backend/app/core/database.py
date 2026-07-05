@@ -57,3 +57,28 @@ async def create_all() -> None:
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if settings.is_sqlite:
+            await conn.run_sync(_ensure_dev_columns)
+
+
+# Columns added after a table was first created. create_all() only creates
+# missing *tables*, never missing *columns*, so in dev (SQLite, no Alembic) we
+# additively backfill them here — never dropping data.
+_DEV_COLUMNS = {
+    "video_jobs": [
+        ("progress", "INTEGER NOT NULL DEFAULT 0"),
+        ("stage", "VARCHAR(60)"),
+    ],
+}
+
+
+def _ensure_dev_columns(conn) -> None:
+    from sqlalchemy import text
+
+    for table, columns in _DEV_COLUMNS.items():
+        existing = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})")}
+        if not existing:
+            continue  # table doesn't exist yet; create_all handled it fresh
+        for name, ddl in columns:
+            if name not in existing:
+                conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")

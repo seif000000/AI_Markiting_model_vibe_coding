@@ -7,10 +7,29 @@ so it is unit-testable on its own.
 """
 from __future__ import annotations
 
+import re
 from typing import Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+_ARABIC_RE = re.compile(r"[؀-ۿݐ-ݿࢠ-ࣿ]")
+
+
+def _shape_rtl(text: str) -> str:
+    """PIL can't join Arabic letters or lay them out right-to-left. Reshape the
+    glyphs into their connected forms and apply the bidi algorithm so the text
+    renders correctly. Latin text is returned unchanged."""
+    if not _ARABIC_RE.search(text):
+        return text
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+
+        return get_display(arabic_reshaper.reshape(text))
+    except Exception:  # noqa: BLE001 — never let caption shaping break a render
+        return text
+
 
 # style presets: (card_fill_rgba, border_rgba, text_rgba)
 STYLES = {
@@ -30,6 +49,7 @@ def _font(size: int):
 
 
 def render_caption(text: str, width: int, height: int, style: str = "modern_dark") -> np.ndarray:
+    text = _shape_rtl(text)
     fill, border, text_color = STYLES.get(style, STYLES["modern_dark"])
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)

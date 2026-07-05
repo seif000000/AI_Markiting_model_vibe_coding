@@ -30,6 +30,8 @@ class VideoJobOut(BaseModel):
     id: str
     project_id: str
     status: str
+    progress: int = 0
+    stage: Optional[str] = None
     error: Optional[str] = None
     recipe: dict
     voiceover_text: Optional[str] = None

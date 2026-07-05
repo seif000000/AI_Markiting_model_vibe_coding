@@ -18,6 +18,7 @@ from app.api import api_router
 from app.core.config import settings
 from app.core.database import create_all
 from app.core.errors import AppError
+from app.core.ffmpeg import ensure_ffmpeg_on_path
 from app.core.logging import configure_logging, get_logger
 
 logger = get_logger("app")
@@ -29,6 +30,8 @@ async def lifespan(app: FastAPI):
     logger.info("Starting %s v%s [%s]", settings.app_name, __version__, settings.environment)
     for sub in ("audio", "videos", "images", "reports"):
         os.makedirs(os.path.join(settings.storage_dir, sub), exist_ok=True)
+    # Video Studio (Whisper/MoviePy) needs a bare `ffmpeg` resolvable on PATH.
+    ensure_ffmpeg_on_path()
     if settings.db_auto_create:
         await create_all()
         logger.info("Database tables ensured (db_auto_create=True).")

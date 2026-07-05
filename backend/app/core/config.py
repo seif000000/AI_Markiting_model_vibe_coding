@@ -54,6 +54,11 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:7b"
 
+    # ---- Stock media (Video Studio b-roll) ----
+    # Free key from https://www.pexels.com/api/ — enables real footage/photos
+    # behind the captions instead of a plain colour background.
+    pexels_api_key: Optional[str] = None
+
     # ---- Storage ----
     storage_dir: str = "storage"
 

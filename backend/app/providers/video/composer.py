@@ -40,6 +40,48 @@ def _bind_ffmpeg() -> None:
 class MoviePyComposer:
     name = "moviepy"
 
+    _VIDEO_EXT = (".mp4", ".mov", ".webm", ".m4v")
+
+    def _cover(self, clip, width: int, height: int):
+        """Scale a clip to fully cover (width,height), then centre-crop."""
+        scale = max(width / clip.w, height / clip.h)
+        clip = clip.resized((round(clip.w * scale), round(clip.h * scale)))
+        return clip.cropped(x_center=clip.w / 2, y_center=clip.h / 2, width=width, height=height)
+
+    def _build_background_sequence(self, paths: List[str], width: int, height: int, duration: float):
+        """Chain b-roll clips/photos to cover `duration`, cover-fitted to the frame."""
+        from moviepy import ColorClip, CompositeVideoClip, ImageClip, VideoFileClip
+
+        usable = [p for p in paths if p and os.path.exists(p)]
+        if not usable:
+            return ColorClip(size=(width, height), color=(15, 23, 42), duration=duration)
+
+        slice_len = max(1.0, duration / len(usable))
+        segments = []
+        t = 0.0
+        for i, path in enumerate(usable):
+            seg_len = min(slice_len, duration - t) if i < len(usable) - 1 else max(0.5, duration - t)
+            if seg_len <= 0:
+                break
+            try:
+                if path.lower().endswith(self._VIDEO_EXT):
+                    raw = VideoFileClip(path, audio=False)
+                    src = raw.subclipped(0, min(seg_len, raw.duration)) if raw.duration > seg_len else raw
+                    seg = self._cover(src, width, height).with_duration(seg_len)
+                else:
+                    # Photo — slow Ken Burns zoom for life.
+                    img = self._cover(ImageClip(path), width, height).with_duration(seg_len)
+                    seg = img.resized(lambda tt: 1 + 0.03 * tt)
+                segments.append(seg.with_start(t))
+                t += seg_len
+            except Exception as exc:  # noqa: BLE001 — one bad clip shouldn't kill the render
+                logger.warning("background clip failed (%s): %s", path, exc)
+                continue
+
+        if not segments:
+            return ColorClip(size=(width, height), color=(15, 23, 42), duration=duration)
+        return CompositeVideoClip(segments, size=(width, height)).with_duration(duration)
+
     def render(
         self,
         audio_path: str,
@@ -51,6 +93,7 @@ class MoviePyComposer:
         words_per_phrase: int = 3,
         caption_style: str = "modern_dark",
         background_image: Optional[str] = None,
+        background_clips: Optional[List[str]] = None,
         background_color=(15, 23, 42),
         captions_enabled: bool = True,
     ) -> str:
@@ -67,12 +110,19 @@ class MoviePyComposer:
             audio = AudioFileClip(audio_path)
             duration = audio.duration
 
-            if background_image and os.path.exists(background_image):
+            if background_clips:
+                # Real b-roll (Pexels): sequence clips to fill the timeline, with a
+                # dark scrim on top so the captions stay readable.
+                bg = self._build_background_sequence(background_clips, width, height, duration)
+            elif background_image and os.path.exists(background_image):
                 bg = ImageClip(background_image).with_duration(duration).resized((width, height))
             else:
                 bg = ColorClip(size=(width, height), color=list(background_color), duration=duration)
 
             clips = [bg]
+            if background_clips:
+                scrim = ColorClip(size=(width, height), color=(0, 0, 0)).with_duration(duration).with_opacity(0.40)
+                clips.append(scrim)
             if captions_enabled and words:
                 # Rebuild WordTiming-like objects for grouping.
                 from app.domain.ports.media import WordTiming

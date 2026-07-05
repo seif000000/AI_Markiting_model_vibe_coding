@@ -33,7 +33,39 @@ export const tokenStore = {
   },
 };
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+// Access tokens expire after 60 min. When one expires the backend replies 401;
+// we transparently exchange the stored refresh token for a fresh pair (once) and
+// retry the original request, so the app doesn't silently break after an hour.
+let refreshInFlight: Promise<boolean> | null = null;
+
+async function refreshTokens(): Promise<boolean> {
+  const refresh_token = tokenStore.getRefresh();
+  if (!refresh_token) return false;
+  // De-dupe concurrent 401s so we only hit /auth/refresh once.
+  if (!refreshInFlight) {
+    refreshInFlight = (async () => {
+      try {
+        const res = await fetch(`${BASE}/auth/refresh`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh_token }),
+        });
+        if (!res.ok) return false;
+        const pair = await res.json();
+        if (!pair?.access_token || !pair?.refresh_token) return false;
+        tokenStore.set(pair.access_token, pair.refresh_token);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        refreshInFlight = null;
+      }
+    })();
+  }
+  return refreshInFlight;
+}
+
+async function request<T>(path: string, options: RequestInit = {}, _retried = false): Promise<T> {
   const headers = new Headers(options.headers);
   if (!(options.body instanceof FormData)) headers.set("Content-Type", "application/json");
   const token = tokenStore.get();
@@ -44,6 +76,15 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     res = await fetch(`${BASE}${path}`, { ...options, headers });
   } catch {
     throw new ApiError("Can't reach the server. Is the backend running on :8000?", "network");
+  }
+
+  // Expired/invalid access token — try to refresh once, then replay the request.
+  if (res.status === 401 && !_retried && path !== "/auth/refresh" && tokenStore.getRefresh()) {
+    if (await refreshTokens()) return request<T>(path, options, true);
+    tokenStore.clear();
+    if (typeof window !== "undefined" && !window.location.pathname.startsWith("/login")) {
+      window.location.href = "/login";
+    }
   }
 
   if (res.status === 204) return undefined as T;
@@ -141,6 +182,8 @@ export interface VideoJob {
   id: string;
   project_id: string;
   status: "pending" | "running" | "completed" | "failed";
+  progress: number;
+  stage: string | null;
   error: string | null;
   recipe: Record<string, unknown>;
   voiceover_text: string | null;
