@@ -83,13 +83,27 @@ class PexelsProvider:
         return src.get("portrait") or src.get("large2x") or src.get("large") or src.get("original")
 
     async def download(self, url: str, dest_path: str) -> Optional[str]:
+        """Stream the file to disk and verify it's complete — a truncated clip
+        makes MoviePy crawl (repeated '0 bytes read' re-seeks), so we'd rather
+        drop it and fall back than ship a half file."""
         try:
             os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-            async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
-                r = await client.get(url)
-                r.raise_for_status()
-                with open(dest_path, "wb") as f:
-                    f.write(r.content)
+            async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
+                async with client.stream("GET", url) as r:
+                    r.raise_for_status()
+                    expected = int(r.headers.get("content-length") or 0)
+                    written = 0
+                    with open(dest_path, "wb") as f:
+                        async for chunk in r.aiter_bytes(1 << 16):
+                            f.write(chunk)
+                            written += len(chunk)
+            if expected and written < expected * 0.98:
+                logger.warning("Pexels download incomplete (%d/%d bytes): %s", written, expected, url)
+                try:
+                    os.remove(dest_path)
+                except OSError:
+                    pass
+                return None
             return dest_path
         except Exception as exc:  # noqa: BLE001
             logger.warning("Pexels download failed (%s): %s", url, exc)

@@ -11,6 +11,7 @@ so the API and this module import even where they aren't installed.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import List, Optional
 
@@ -208,12 +209,17 @@ class VideoService:
         bg_color = tuple(recipe.get("background_color") or (15, 23, 42))
         format_list = recipe.get("formats", ["9:16"])
         for idx, f in enumerate(format_list):
-            await VideoService._progress(
-                session, job, f"Rendering {f}", 65 + round(30 * idx / max(1, len(format_list)))
-            )
+            # Each format owns a 30%-wide band of the bar; the render callback moves
+            # the bar *within* that band so it never looks frozen during the encode.
+            base = 65 + round(30 * idx / max(1, len(format_list)))
+            span = round(30 / max(1, len(format_list)))
+            await VideoService._progress(session, job, f"Rendering {f}", base)
             size = fmt.resolve(f)
             out_path = os.path.join(video_dir, f"video_{job.id}_{f.replace(':', 'x')}.mp4")
-            composer.render(
+
+            holder = {"frac": 0.0}
+            render = asyncio.create_task(asyncio.to_thread(
+                composer.render,
                 audio_path=audio_path,
                 words=words_data,
                 output_path=out_path,
@@ -224,7 +230,14 @@ class VideoService:
                 captions_enabled=cap.get("enabled", True),
                 background_clips=bg_clips or None,
                 background_color=bg_color,
-            )
+                on_progress=lambda fr: holder.update(frac=fr),
+            ))
+            while not render.done():
+                await asyncio.sleep(1.5)
+                await VideoService._progress(
+                    session, job, f"Rendering {f}", min(base + span - 1, base + round(span * holder["frac"]))
+                )
+            await render  # surface any render exception
             outputs.append({"format": f, "url": _media_url(out_path), "path": out_path})
 
         job.outputs = outputs

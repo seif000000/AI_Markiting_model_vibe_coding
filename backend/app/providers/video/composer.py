@@ -8,7 +8,7 @@ lazily and FFmpeg is bound at call time (Windows-friendly, from the prototype).
 from __future__ import annotations
 
 import os
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from app.core.errors import ConfigurationError, ProviderError
 from app.core.logging import get_logger
@@ -16,6 +16,29 @@ from app.modules.video.captioning import group_into_phrases
 from app.providers.video.captions import render_caption
 
 logger = get_logger(__name__)
+
+
+def _make_logger(on_progress: Optional[Callable[[float], None]]):
+    """A proglog logger that reports the render's frame progress as a 0..1 fraction,
+    so the UI's progress bar can move during the (slow, CPU-bound) encode."""
+    if on_progress is None:
+        return "bar"
+    try:
+        from proglog import ProgressBarLogger
+
+        class _CB(ProgressBarLogger):
+            def bars_callback(self, bar, attr, value, old_value=None):
+                if attr == "index":
+                    total = (self.bars.get(bar) or {}).get("total") or 0
+                    if total:
+                        try:
+                            on_progress(min(1.0, value / total))
+                        except Exception:  # noqa: BLE001
+                            pass
+
+        return _CB()
+    except Exception:  # noqa: BLE001
+        return "bar"
 
 
 def _bind_ffmpeg() -> None:
@@ -96,6 +119,7 @@ class MoviePyComposer:
         background_clips: Optional[List[str]] = None,
         background_color=(15, 23, 42),
         captions_enabled: bool = True,
+        on_progress: Optional[Callable[[float], None]] = None,
     ) -> str:
         _bind_ffmpeg()
         try:
@@ -139,7 +163,8 @@ class MoviePyComposer:
             video = CompositeVideoClip(clips).with_audio(audio)
             os.makedirs(os.path.dirname(output_path), exist_ok=True)
             video.write_videofile(
-                output_path, fps=fps, codec="libx264", audio_codec="aac", logger="bar"
+                output_path, fps=fps, codec="libx264", audio_codec="aac",
+                logger=_make_logger(on_progress),
             )
             audio.close()
             for c in clips:
