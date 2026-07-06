@@ -15,6 +15,7 @@ from app.core.errors import ConfigurationError, ProviderError
 from app.core.logging import get_logger
 from app.domain.ports.llm import ChatMessage, LLMProvider, LLMResult
 from app.providers.llm.gemini import GeminiProvider
+from app.providers.llm.nvidia import NvidiaProvider
 from app.providers.llm.ollama import OllamaProvider
 
 logger = get_logger(__name__)
@@ -26,6 +27,7 @@ class LLMGateway:
         self._register_defaults()
 
     def _register_defaults(self) -> None:
+        self.register(NvidiaProvider())
         self.register(GeminiProvider())
         self.register(OllamaProvider())
 

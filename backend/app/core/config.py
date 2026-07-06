@@ -43,10 +43,16 @@ class Settings(BaseSettings):
     cors_origins: List[str] = Field(default_factory=lambda: ["http://localhost:3000", "*"])
 
     # ---- AI Provider Gateway ----
-    # Decision (Phase 0): default to Gemini free-tier for speed today, Ollama wired
-    # and ready so the whole system can flip to fully-local anytime.
-    default_llm_provider: str = "gemini"  # "gemini" | "ollama"
-    llm_fallback_provider: Optional[str] = "ollama"
+    # Default to NVIDIA NIM (free, powerful open models — Llama 3.3 70B etc.) for
+    # the heavy writing/video work, with Gemini as automatic fallback and Ollama
+    # wired so the system can flip to fully-local anytime. Nothing is thrown away.
+    default_llm_provider: str = "nvidia"  # "nvidia" | "gemini" | "ollama"
+    llm_fallback_provider: Optional[str] = "gemini"
+
+    # NVIDIA build.nvidia.com — OpenAI-compatible endpoint. Key looks like nvapi-...
+    nvidia_api_key: Optional[str] = None
+    nvidia_model: str = "meta/llama-3.3-70b-instruct"
+    nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
 
     gemini_api_key: Optional[str] = None
     gemini_model: str = "gemini-flash-latest"

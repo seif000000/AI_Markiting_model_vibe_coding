@@ -35,7 +35,8 @@ Free-first (open models), provider-pluggable, built to become a real SaaS.
 ### Foundation (Phase 0)
 - Clean / Hexagonal architecture, modular monolith. Dependencies point inward.
 - **AI Provider Gateway** — every AI call routes through one gateway with auto-fallback.
-  Adapters: **Gemini** (REST/httpx, free tier) + **Ollama** (local). Paid providers = drop-in later.
+  Adapters: **NVIDIA NIM** (default — free Llama 3.3 70B etc.) + **Gemini** (REST/httpx, free tier, fallback)
+  + **Ollama** (local). Paid providers = drop-in later.
 - Async **SQLAlchemy 2.0** + **Alembic**. `SQLite → PostgreSQL` by changing one env var.
 - **JWT auth + RBAC** (4 roles), **multi-tenant** (`workspace_id` on every row).
 - Config, DI, structured logging & errors.
@@ -133,3 +134,6 @@ Full design: the **Architecture Blueprint** artifact (layers, ERD, agents, capab
 - **2026-07-04** — Phase 0 foundation; Website Analyzer + Exports; SEO; Video; Frontend dashboard (4 tabs);
   housekeeping (secrets untracked, prototype removed); **turnkey** Gemini REST adapter; **Social + Competitor**
   modules + UI tabs (6 tabs total). First clean git commit.
+- **2026-07-06** — Added **NVIDIA NIM** LLM adapter (OpenAI-compatible REST/httpx; free Llama 3.3 70B / Qwen /
+  DeepSeek). Now the **default** provider for all writing + video work; Gemini is the automatic fallback (nothing
+  thrown away), Ollama still wired. Verified live: gateway fallback proven end-to-end.
