@@ -50,8 +50,10 @@ class Settings(BaseSettings):
     llm_fallback_provider: Optional[str] = "gemini"
 
     # NVIDIA build.nvidia.com — OpenAI-compatible endpoint. Key looks like nvapi-...
+    # Default = Nemotron Ultra (strong reasoning). For high-volume/fast writing you
+    # can switch NVIDIA_MODEL to meta/llama-3.3-70b-instruct in .env anytime.
     nvidia_api_key: Optional[str] = None
-    nvidia_model: str = "meta/llama-3.3-70b-instruct"
+    nvidia_model: str = "nvidia/nemotron-3-ultra-550b-a55b"
     nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
 
     gemini_api_key: Optional[str] = None
