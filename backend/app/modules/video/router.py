@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import List
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Response, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -33,6 +33,37 @@ async def create_video_job(
     """Submit a render recipe → 202 + job id. Poll GET /jobs/{id} for outputs."""
     service = VideoService(db)
     job = await service.submit(ctx.workspace_id, project_id, recipe.model_dump())
+    await db.commit()
+    background.add_task(VideoService.run_job, job.id)
+    response.headers["Location"] = f"/api/v1/projects/{project_id}/video/jobs/{job.id}"
+    return job
+
+
+@router.post("/upload", response_model=VideoJobOut, status_code=202)
+async def upload_video_for_captions(
+    project_id: str,
+    background: BackgroundTasks,
+    response: Response,
+    file: UploadFile = File(..., description="The video to caption (mp4/mov/webm/m4v/avi/mkv)"),
+    style: str = Form("modern_dark"),
+    words_per_phrase: int = Form(3),
+    language: str = Form("ar"),
+    effects: str = Form("", description="Comma-separated effects, e.g. 'zoom'"),
+    ctx: AuthContext = Depends(require_role(Role.EDITOR)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Upload a real video (e.g. a teacher's clip) → auto-transcribe → burn animated
+    captions + optional effects onto it. 202 + job id; poll GET /jobs/{id}."""
+    service = VideoService(db)
+    job = await service.submit_upload(
+        ctx.workspace_id, project_id, file,
+        {
+            "style": style,
+            "words_per_phrase": words_per_phrase,
+            "language": language,
+            "effects": [e.strip() for e in effects.split(",") if e.strip()],
+        },
+    )
     await db.commit()
     background.add_task(VideoService.run_job, job.id)
     response.headers["Location"] = f"/api/v1/projects/{project_id}/video/jobs/{job.id}"

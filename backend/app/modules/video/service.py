@@ -70,6 +70,37 @@ class VideoService:
             VideoJob(workspace_id=workspace_id, project_id=project_id, status="pending", recipe=recipe)
         )
 
+    async def submit_upload(self, workspace_id: str, project_id: str, file, opts: dict) -> VideoJob:
+        """Save an uploaded video and queue a caption+effects job for it."""
+        import uuid
+
+        await self.projects.get_scoped(workspace_id, project_id)  # tenant check
+        ext = os.path.splitext(getattr(file, "filename", "") or "")[1].lower() or ".mp4"
+        if ext not in (".mp4", ".mov", ".webm", ".m4v", ".avi", ".mkv"):
+            raise BadRequestError("Unsupported video format. Use mp4, mov, webm, m4v, avi or mkv.")
+        uploads_dir = os.path.join(settings.storage_dir, "uploads")
+        os.makedirs(uploads_dir, exist_ok=True)
+        dest = os.path.join(uploads_dir, f"{uuid.uuid4().hex}{ext}")
+        data = await file.read()
+        if not data:
+            raise BadRequestError("The uploaded file is empty.")
+        with open(dest, "wb") as fh:
+            fh.write(data)
+        recipe = {
+            "mode": "caption_upload",
+            "source_video": dest,
+            "language": opts.get("language", "ar"),
+            "effects": [e for e in (opts.get("effects") or []) if e],
+            "captions": {
+                "enabled": True,
+                "style": opts.get("style", "modern_dark"),
+                "words_per_phrase": int(opts.get("words_per_phrase", 3)),
+            },
+        }
+        return await self.jobs.add(
+            VideoJob(workspace_id=workspace_id, project_id=project_id, status="pending", recipe=recipe)
+        )
+
     async def list(self, workspace_id: str, project_id: str) -> List[VideoJob]:
         await self.projects.get_scoped(workspace_id, project_id)
         return await self.jobs.list_for_project(project_id)
@@ -95,7 +126,10 @@ class VideoService:
             job.progress = 3
             await session.commit()
             try:
-                await VideoService._execute(session, repo, job)
+                if (job.recipe or {}).get("mode") == "caption_upload":
+                    await VideoService._execute_caption_upload(session, repo, job)
+                else:
+                    await VideoService._execute(session, repo, job)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Video job %s failed", job_id)
                 await session.rollback()
@@ -141,6 +175,62 @@ class VideoService:
                     paths.append(dest)
         logger.info("b-roll: %d clip(s) from %d query(ies)", len(paths), len(queries))
         return paths
+
+    @staticmethod
+    async def _execute_caption_upload(session, repo: VideoJobRepository, job: VideoJob) -> None:
+        """Uploaded-video flow: extract audio → Whisper transcribe → burn captions
+        (+ optional effects) onto the ORIGINAL video, keeping its own voice."""
+        recipe = job.recipe or {}
+        source = recipe.get("source_video")
+        if not source or not os.path.exists(source):
+            raise BadRequestError("The uploaded video could not be found on the server.")
+        audio_dir = os.path.join(settings.storage_dir, "audio")
+        video_dir = os.path.join(settings.storage_dir, "videos")
+        os.makedirs(audio_dir, exist_ok=True)
+        os.makedirs(video_dir, exist_ok=True)
+        composer = MoviePyComposer()
+
+        # 1) pull the audio track out for transcription
+        await VideoService._progress(session, job, "Extracting audio", 15)
+        audio_path = os.path.join(audio_dir, f"upload_{job.id}.mp3")
+        await asyncio.to_thread(composer.extract_audio, source, audio_path)
+        job.audio_url = _media_url(audio_path)
+
+        # 2) Whisper → word timings (the only caption source for uploaded footage)
+        await VideoService._progress(session, job, "Transcribing speech", 35)
+        words = await asyncio.to_thread(
+            WhisperTranscriber().transcribe, audio_path, recipe.get("language", "ar")
+        )
+        words_data = [{"word": w.word, "start": w.start, "end": w.end} for w in words]
+        job.transcript = words_data
+        job.voiceover_text = " ".join(w["word"] for w in words_data)
+        await VideoService._progress(session, job, "Adding captions & effects", 60)
+
+        # 3) burn captions + effects onto the original video
+        cap = recipe.get("captions", {}) or {}
+        out_path = os.path.join(video_dir, f"captioned_{job.id}.mp4")
+        holder = {"frac": 0.0}
+        render = asyncio.create_task(asyncio.to_thread(
+            composer.caption_video,
+            source_path=source,
+            words=words_data,
+            output_path=out_path,
+            caption_style=cap.get("style", "modern_dark"),
+            words_per_phrase=cap.get("words_per_phrase", 3),
+            effects=recipe.get("effects", []),
+            on_progress=lambda fr: holder.update(frac=fr),
+        ))
+        while not render.done():
+            await asyncio.sleep(1.5)
+            await VideoService._progress(session, job, "Rendering", min(97, 60 + round(37 * holder["frac"])))
+        await render  # surface any render exception
+
+        job.outputs = [{"format": "captioned", "url": _media_url(out_path), "path": out_path}]
+        job.status = "completed"
+        job.stage = "Done"
+        job.progress = 100
+        await session.commit()
+        logger.info("Caption-upload job %s completed", job.id)
 
     @staticmethod
     async def _progress(session, job: VideoJob, stage: str, pct: int) -> None:

@@ -105,6 +105,96 @@ class MoviePyComposer:
             return ColorClip(size=(width, height), color=(15, 23, 42), duration=duration)
         return CompositeVideoClip(segments, size=(width, height)).with_duration(duration)
 
+    @staticmethod
+    def extract_audio(video_path: str, audio_out: str) -> str:
+        """Pull the audio track out of an uploaded video so Whisper can transcribe it."""
+        _bind_ffmpeg()
+        try:
+            from moviepy import VideoFileClip
+        except ImportError as exc:
+            raise ConfigurationError("moviepy is not installed. Run: pip install moviepy") from exc
+        clip = VideoFileClip(video_path)
+        try:
+            if clip.audio is None:
+                raise ProviderError("The uploaded video has no audio track to caption.")
+            os.makedirs(os.path.dirname(audio_out) or ".", exist_ok=True)
+            clip.audio.write_audiofile(audio_out, logger=None)
+        finally:
+            clip.close()
+        return audio_out
+
+    def caption_video(
+        self,
+        source_path: str,
+        words: List[dict],
+        output_path: str,
+        *,
+        caption_style: str = "modern_dark",
+        words_per_phrase: int = 3,
+        effects: Optional[List[str]] = None,
+        fps: Optional[int] = None,
+        max_width: int = 1080,
+        on_progress: Optional[Callable[[float], None]] = None,
+    ) -> str:
+        """Burn animated captions (+ optional effects) onto an EXISTING video,
+        keeping its own audio. Powers the 'upload a teacher's clip' flow.
+
+        effects: any of {"zoom"} — a slow cinematic punch-in. Captions are always
+        applied when `words` is non-empty.
+        """
+        _bind_ffmpeg()
+        try:
+            from moviepy import CompositeVideoClip, ImageClip, VideoFileClip  # noqa: F401
+        except ImportError as exc:
+            raise ConfigurationError("moviepy is not installed. Run: pip install moviepy") from exc
+
+        effects = effects or []
+        try:
+            base = VideoFileClip(source_path)
+            source_audio = base.audio
+            width, height = base.w, base.h
+            if width > max_width:  # cap resolution so the encode stays quick
+                scale = max_width / width
+                base = base.resized((round(width * scale), round(height * scale)))
+                width, height = base.w, base.h
+            duration = base.duration
+            out_fps = fps or int(round(base.fps or 24))
+
+            layers = []
+            if "zoom" in effects:
+                zoomed = base.resized(lambda t: 1 + 0.06 * (t / max(0.1, duration))).with_position("center")
+                layers.append(zoomed)
+            else:
+                layers.append(base)
+
+            if words:
+                from app.domain.ports.media import WordTiming
+                wt = [WordTiming(x["word"], x["start"], x["end"]) for x in words]
+                for phrase in group_into_phrases(wt, words_per_phrase):
+                    frame = render_caption(phrase["text"], width, height, caption_style)
+                    cap = (
+                        ImageClip(frame)
+                        .with_start(phrase["start"])
+                        .with_duration(max(0.1, phrase["end"] - phrase["start"]))
+                    )
+                    layers.append(cap)
+
+            video = CompositeVideoClip(layers, size=(width, height)).with_duration(duration)
+            if source_audio is not None:
+                video = video.with_audio(source_audio)
+            os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+            video.write_videofile(
+                output_path, fps=out_fps, codec="libx264", audio_codec="aac",
+                logger=_make_logger(on_progress),
+            )
+            base.close()
+            return output_path
+        except (ConfigurationError, ProviderError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("caption_video failed")
+            raise ProviderError(f"Video captioning failed: {exc}") from exc
+
     def render(
         self,
         audio_path: str,

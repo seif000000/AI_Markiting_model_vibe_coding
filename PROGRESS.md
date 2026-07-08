@@ -52,12 +52,13 @@ Free-first (open models), provider-pluggable, built to become a real SaaS.
 | **content** | articles, landing, email, ads, social copy — multi-tone incl. Egyptian Arabic | ✅ | ✅ live |
 | **social** | platform-native posts (hook, caption, hashtags, CTA, image prompt) | ✅ | ✅ live |
 | **competitor** | fetches competitor homepages (real signals) → gaps & opportunities | ✅ | ✅ live |
-| **video** | script → AI voiceover → Whisper captions → multi-format render | ✅ | ✅ logic + wiring |
+| **video** | (a) script → AI voiceover → Whisper captions → changing b-roll → multi-format render; (b) **upload a real clip → auto-transcribe → burn captions + effects, keeping its own audio** | ✅ | ✅ **live, full HTTP flow** |
 | **system** | health + provider status | — | ✅ |
 
 ### Frontend (Next.js 16 + React 19 + Tailwind v4, dark)
 - Login/register, dashboard (projects + create modal).
 - **Project workspace with 6 tabs:** Website Analysis · SEO · Content · Social · Video Studio · Competitors.
+  - **Video Studio** has two modes: *From script* (generate) and *Caption my video* (upload + auto-caption + effects).
 - Typed API client, JWT auth, live provider-health in the sidebar.
 
 ### Tooling
@@ -137,3 +138,12 @@ Full design: the **Architecture Blueprint** artifact (layers, ERD, agents, capab
 - **2026-07-06** — Added **NVIDIA NIM** LLM adapter (OpenAI-compatible REST/httpx; free Llama 3.3 70B / Qwen /
   DeepSeek). Now the **default** provider for all writing + video work; Gemini is the automatic fallback (nothing
   thrown away), Ollama still wired. Verified live: gateway fallback proven end-to-end.
+- **2026-07-08** — **Video Studio now fully working & FREE/local** (Python 3.10 `.venv310` has all media deps —
+  the old "Py 3.9 blocks video" problem is gone). Verified a real render end-to-end (edge-tts → Whisper → MoviePy).
+  **New feature: upload a real video (e.g. a teacher's clip) → auto-caption + effects.** New `POST /video/upload`
+  (multipart), `VideoService.submit_upload` + `_execute_caption_upload` (extract audio → Whisper → burn captions),
+  `composer.caption_video()` / `extract_audio()` (keeps the original audio, optional "zoom" effect), and a
+  **Video tab mode switch** (From script | Caption my video) in the frontend. Verified via the **full HTTP flow**
+  (register → project → upload → poll → served output). No paid APIs used.
+  Note: **fal.ai key received but the account has no balance** (403 "Exhausted balance") — not wired; the free local
+  pipeline covers both use cases, so fal.ai is optional/deferred until funded.

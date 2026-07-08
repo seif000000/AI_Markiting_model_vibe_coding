@@ -274,6 +274,9 @@ export const api = {
   // video
   createVideoJob: (projectId: string, recipe: VideoRecipe) =>
     request<VideoJob>(`/projects/${projectId}/video/jobs`, { method: "POST", body: JSON.stringify(recipe) }),
+  // Upload a real clip (e.g. a teacher's video) → auto captions + effects burned on.
+  uploadVideoForCaptions: (projectId: string, form: FormData) =>
+    request<VideoJob>(`/projects/${projectId}/video/upload`, { method: "POST", body: form }),
   listVideoJobs: (projectId: string) => request<VideoJob[]>(`/projects/${projectId}/video/jobs`),
   getVideoJob: (projectId: string, jobId: string) =>
     request<VideoJob>(`/projects/${projectId}/video/jobs/${jobId}`),
@@ -339,4 +342,9 @@ export const CAPTION_STYLES = [
   { value: "modern_dark", label: "Modern Dark" },
   { value: "bold_yellow", label: "Bold Yellow" },
   { value: "clean_white", label: "Clean White" },
+];
+
+// Effects applied when captioning an uploaded video.
+export const VIDEO_EFFECTS = [
+  { value: "zoom", label: "Slow zoom (Ken Burns)" },
 ];
