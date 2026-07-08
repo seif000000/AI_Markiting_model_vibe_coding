@@ -28,7 +28,10 @@ def _make_logger(on_progress: Optional[Callable[[float], None]]):
 
         class _CB(ProgressBarLogger):
             def bars_callback(self, bar, attr, value, old_value=None):
-                if attr == "index":
+                # write_videofile drives TWO bars: audio chunks then video frames.
+                # Only track the video frame bar ('t'/'frame') — otherwise the audio
+                # bar races to 100% first and the % visibly jumps backward.
+                if attr == "index" and (bar in ("t", "frame") or str(bar).startswith("t")):
                     total = (self.bars.get(bar) or {}).get("total") or 0
                     if total:
                         try:

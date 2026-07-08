@@ -30,14 +30,14 @@ class PexelsProvider:
     def enabled(self) -> bool:
         return bool(self.api_key)
 
-    async def _get(self, url: str, params: dict) -> dict:
+    async def _get(self, url: str, params: dict, timeout: float = 15) -> dict:
         headers = {"Authorization": self.api_key or ""}
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=timeout) as client:
             r = await client.get(url, params=params, headers=headers)
             r.raise_for_status()
             return r.json()
 
-    async def best_video(self, query: str, portrait: bool = True) -> Optional[dict]:
+    async def best_video(self, query: str, portrait: bool = True, timeout: float = 15) -> Optional[dict]:
         """Return {link, width, height, duration} for the best clip, or None."""
         if not self.enabled:
             return None
@@ -46,6 +46,7 @@ class PexelsProvider:
             data = await self._get(
                 _VIDEO_URL,
                 {"query": query, "orientation": orientation, "per_page": 5, "size": "medium"},
+                timeout=timeout,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Pexels video search failed for %r: %s", query, exc)
@@ -65,13 +66,14 @@ class PexelsProvider:
                     best = cand
         return best
 
-    async def best_photo(self, query: str, portrait: bool = True) -> Optional[str]:
+    async def best_photo(self, query: str, portrait: bool = True, timeout: float = 15) -> Optional[str]:
         if not self.enabled:
             return None
         orientation = "portrait" if portrait else "landscape"
         try:
             data = await self._get(
-                _PHOTO_URL, {"query": query, "orientation": orientation, "per_page": 5}
+                _PHOTO_URL, {"query": query, "orientation": orientation, "per_page": 5},
+                timeout=timeout,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Pexels photo search failed for %r: %s", query, exc)
@@ -82,13 +84,14 @@ class PexelsProvider:
         src = photos[0].get("src", {})
         return src.get("portrait") or src.get("large2x") or src.get("large") or src.get("original")
 
-    async def download(self, url: str, dest_path: str) -> Optional[str]:
+    async def download(self, url: str, dest_path: str, timeout: float = 40) -> Optional[str]:
         """Stream the file to disk and verify it's complete — a truncated clip
         makes MoviePy crawl (repeated '0 bytes read' re-seeks), so we'd rather
-        drop it and fall back than ship a half file."""
+        drop it and fall back than ship a half file. Bounded timeout so a slow
+        clip can't stall the whole render (audio done, video 'never comes')."""
         try:
             os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-            async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
                 async with client.stream("GET", url) as r:
                     r.raise_for_status()
                     expected = int(r.headers.get("content-length") or 0)

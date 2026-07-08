@@ -42,6 +42,17 @@ _CLEAN_SYSTEM = (
     "nothing else."
 )
 
+# For Egyptian voices we don't just preserve the text — we rewrite the spoken
+# lines into natural, everyday Egyptian colloquial (عامية مصرية) so the neural
+# voice sounds 100% Egyptian, never Modern-Standard/formal.
+_EGYPTIAN_SYSTEM = (
+    "أنت كاتب سكريبت مصري محترف. حوّل النص اللي جايلك لكلام منطوق بالعامية المصرية "
+    "الطبيعية زي ما المصريين بيتكلموا في الشارع بالظبط — مش فصحى ولا أي لهجة تانية. "
+    "شيل أي إشارات إخراج أو عناوين (Hook/CTA) أو مؤثرات أو أسماء ممثلين، وسيب الكلام "
+    "المنطوق بس. حافظ على نفس المعنى والرسالة، بس اللهجة لازم تبقى مصرية ١٠٠٪ وسلسة "
+    "للنطق. رجّع فقرة واحدة بالعامية المصرية بس، من غير أي شرح أو كلام زيادة."
+)
+
 _BROLL_SYSTEM = (
     "You are a video art director choosing stock b-roll. Given a voiceover script, "
     "output ONLY a JSON array of 4-6 short ENGLISH stock-footage search phrases "
@@ -141,39 +152,48 @@ class VideoService:
                     await session.commit()
 
     @staticmethod
-    async def _fetch_broll(voiceover_text: str, job_id: str, portrait: bool) -> list:
-        """Ask the LLM for b-roll search terms, then download one Pexels clip each."""
+    async def _fetch_broll(voiceover_text: str, job_id: str, portrait: bool, on_step=None) -> list:
+        """Ask the LLM for b-roll search terms, then download one Pexels clip each.
+
+        Bounded on every axis so it can NEVER stall the render (the classic
+        'audio done, video never comes' bug): at most 4 clips, short per-request
+        timeouts, and `on_step(done, total)` fires so the progress bar keeps
+        moving while clips download.
+        """
         pexels = PexelsProvider()
         if not pexels.enabled:
             logger.info("Pexels not configured (PEXELS_API_KEY) — using colour background.")
             return []
-        # 1) LLM → English scene queries
+        # 1) LLM → English scene queries (cap at 4 for speed)
         queries: list = []
         try:
             res = await get_llm_gateway().prompt(voiceover_text[:1500], system=_BROLL_SYSTEM, temperature=0.4)
             parsed = extract_json(res.text, default=[])
-            queries = [str(q).strip() for q in parsed if str(q).strip()][:6]
+            queries = [str(q).strip() for q in parsed if str(q).strip()][:4]
         except Exception as exc:  # noqa: BLE001
             logger.warning("b-roll query generation failed: %s", exc)
         if not queries:
             queries = ["team working office", "happy people technology", "city lifestyle"]
-        # 2) download one clip per query (video, photo fallback)
+        # 2) download one clip per query (video, photo fallback), bounded timeouts
         broll_dir = os.path.join(settings.storage_dir, "broll")
         os.makedirs(broll_dir, exist_ok=True)
         paths: list = []
+        total = len(queries)
         for i, q in enumerate(queries):
-            vid = await pexels.best_video(q, portrait=portrait)
+            if on_step:
+                await on_step(i, total)
+            vid = await pexels.best_video(q, portrait=portrait, timeout=12)
             if vid:
                 dest = os.path.join(broll_dir, f"{job_id}_{i}.mp4")
-                if await pexels.download(vid["link"], dest):
+                if await pexels.download(vid["link"], dest, timeout=35):
                     paths.append(dest)
                     continue
-            photo = await pexels.best_photo(q, portrait=portrait)
+            photo = await pexels.best_photo(q, portrait=portrait, timeout=12)
             if photo:
                 dest = os.path.join(broll_dir, f"{job_id}_{i}.jpg")
-                if await pexels.download(photo, dest):
+                if await pexels.download(photo, dest, timeout=20):
                     paths.append(dest)
-        logger.info("b-roll: %d clip(s) from %d query(ies)", len(paths), len(queries))
+        logger.info("b-roll: %d clip(s) from %d query(ies)", len(paths), total)
         return paths
 
     @staticmethod
@@ -251,10 +271,17 @@ class VideoService:
         # the render — fall back to the raw script.
         script = recipe.get("script", "")
         voiceover_text = script
+        voice_id = recipe.get("voice_id", "ar-EG-ShakirNeural")
         if recipe.get("clean_script", True):
             await VideoService._progress(session, job, "Cleaning script", 10)
+            # Egyptian voices → rewrite the spoken text into natural Egyptian
+            # colloquial so the neural voice sounds 100% Egyptian (not formal).
+            is_egyptian = str(voice_id).startswith("ar-EG")
+            clean_prompt = _EGYPTIAN_SYSTEM if is_egyptian else _CLEAN_SYSTEM
             try:
-                result = await get_llm_gateway().prompt(script, system=_CLEAN_SYSTEM, temperature=0.2)
+                result = await get_llm_gateway().prompt(
+                    script, system=clean_prompt, temperature=0.4 if is_egyptian else 0.2
+                )
                 cleaned = result.text.strip()
                 if cleaned:
                     voiceover_text = cleaned
@@ -265,7 +292,6 @@ class VideoService:
 
         # 2) TTS
         await VideoService._progress(session, job, "Generating voiceover", 30)
-        voice_id = recipe.get("voice_id", "ar-EG-ShakirNeural")
         audio_path = os.path.join(audio_dir, f"voiceover_{job.id}.mp3")
         synthesizer = resolve_synthesizer(voice_id)
         await synthesizer.synthesize(voiceover_text, audio_path, voice_id)
@@ -288,9 +314,23 @@ class VideoService:
         # 3b) fetch real b-roll (Pexels) so the video shows relevant footage, not a
         # flat colour. Portrait footage for vertical formats. Best-effort: any
         # failure just falls back to the colour background.
-        await VideoService._progress(session, job, "Finding visuals", 62)
+        await VideoService._progress(session, job, "Finding visuals", 60)
         want_portrait = any(fmt.resolve(f)[1] >= fmt.resolve(f)[0] for f in recipe.get("formats", ["9:16"]))
-        bg_clips = await VideoService._fetch_broll(voiceover_text, job.id, want_portrait)
+
+        async def _broll_step(done: int, total: int) -> None:
+            # move the bar 60→65 as clips download so it never looks frozen
+            pct = 60 + round(5 * done / max(1, total))
+            await VideoService._progress(session, job, f"Finding visuals ({done}/{total})", pct)
+
+        # Hard overall budget: even if Pexels is slow, the video must render.
+        try:
+            bg_clips = await asyncio.wait_for(
+                VideoService._fetch_broll(voiceover_text, job.id, want_portrait, _broll_step),
+                timeout=90,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("b-roll fetch exceeded 90s budget — rendering on colour background")
+            bg_clips = []
 
         # 4) render each format — spread 65→95% evenly across the requested formats
         cap = recipe.get("captions", {}) or {}
@@ -322,11 +362,14 @@ class VideoService:
                 background_color=bg_color,
                 on_progress=lambda fr: holder.update(frac=fr),
             ))
+            shown = base
             while not render.done():
                 await asyncio.sleep(1.5)
-                await VideoService._progress(
-                    session, job, f"Rendering {f}", min(base + span - 1, base + round(span * holder["frac"]))
-                )
+                # monotonic: never let the bar jump backwards during the encode
+                target = min(base + span - 1, base + round(span * holder["frac"]))
+                if target > shown:
+                    shown = target
+                    await VideoService._progress(session, job, f"Rendering {f}", shown)
             await render  # surface any render exception
             outputs.append({"format": f, "url": _media_url(out_path), "path": out_path})
 
