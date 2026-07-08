@@ -117,15 +117,15 @@ function NewProjectModal({ onClose, onCreated }: { onClose: () => void; onCreate
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={onClose}>
-      <Card className="w-full max-w-lg animate-in" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between border-b border-border p-5">
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 p-4 py-8 backdrop-blur-sm" onClick={onClose}>
+      <Card className="my-auto flex max-h-[90vh] w-full max-w-lg flex-col animate-in" onClick={(e) => e.stopPropagation()}>
+        <div className="flex shrink-0 items-center justify-between border-b border-border p-5">
           <h2 className="font-semibold">New project</h2>
-          <button onClick={onClose} className="rounded-md p-1 text-fg-muted hover:bg-surface-2 hover:text-fg">
+          <button type="button" onClick={onClose} className="rounded-md p-1 text-fg-muted hover:bg-surface-2 hover:text-fg">
             <X className="h-4 w-4" />
           </button>
         </div>
-        <form onSubmit={submit} className="max-h-[70vh] space-y-4 overflow-y-auto p-5">
+        <form onSubmit={submit} className="space-y-4 overflow-y-auto p-5">
           <Field label="Business name *">
             <Input required value={form.name} onChange={set("name")} placeholder="Aroma Studios" />
           </Field>
