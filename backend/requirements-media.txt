@@ -5,7 +5,8 @@
 #   pip install -r requirements-media.txt
 #
 moviepy            # video composition
-openai-whisper     # word-level caption timestamps (pulls torch ~ large)
+faster-whisper     # PREFERRED ASR: large-v3 word timings, fast int8 on CPU, great Arabic
+openai-whisper     # fallback ASR if faster-whisper is unavailable (pulls torch ~ large)
 imageio-ffmpeg     # bundled ffmpeg fallback
 edge-tts           # free neural TTS voices (needs Python 3.10+; used by Video Studio)
 arabic-reshaper    # join Arabic letters for captions

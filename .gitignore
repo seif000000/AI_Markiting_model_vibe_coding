@@ -37,6 +37,8 @@ backend/venv/
 # ── Generated media & reports (runtime storage) ────────────
 backend/storage/
 storage/
+# ── Whisper model weights (huge, ~1.5GB — re-downloaded on first run) ──
+backend/models/
 # legacy prototype output (kept out if regenerated)
 backend/static/
 

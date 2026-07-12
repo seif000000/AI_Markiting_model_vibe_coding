@@ -147,3 +147,10 @@ Full design: the **Architecture Blueprint** artifact (layers, ERD, agents, capab
   (register → project → upload → poll → served output). No paid APIs used.
   Note: **fal.ai key received but the account has no balance** (403 "Exhausted balance") — not wired; the free local
   pipeline covers both use cases, so fal.ai is optional/deferred until funded.
+- **2026-07-12** — **Caption accuracy upgrade: `faster-whisper large-v3`** replaces the old `tiny` model. Rewrote
+  `whisper_asr.py` to prefer faster-whisper (CTranslate2, int8 on CPU — far better Arabic/Egyptian accuracy),
+  openai-whisper kept as fallback. Model weights download **inside the project** (`backend/models/whisper/`, gitignored)
+  via `download_root` so the app is portable across machines. New env: `WHISPER_MODEL=large-v3`, `WHISPER_DEVICE`,
+  `WHISPER_COMPUTE`, `WHISPER_DOWNLOAD_ROOT`. Evaluated Opus.pro / Runway Gen-4 / Kling (all closed paid clouds, wrong
+  use-case) and Qwen3-VL-8B (useful for smart auto-editing but needs a GPU — deferred to Phase-2). Full steps recorded
+  in `docs/VIDEO_CAPTIONS_UPGRADE.md`.
