@@ -22,8 +22,10 @@ from app.core.database import AsyncSessionLocal
 from app.core.errors import BadRequestError, ForbiddenError, NotFoundError
 from app.core.json_utils import extract_json
 from app.core.logging import get_logger
+from app.domain.ports.media import WordTiming
 from app.infrastructure.models.video import VideoJob
 from app.infrastructure.repositories.video_repo import VideoJobRepository
+from app.modules.video.captioning import segment_captions
 from app.modules.projects.service import ProjectService
 from app.modules.video import formats as fmt
 from app.providers.llm.gateway import get_llm_gateway
@@ -61,6 +63,28 @@ _BROLL_SYSTEM = (
     '["student studying laptop","online video call teacher","happy graduate","typing on phone"]. '
     "JSON array only, no prose."
 )
+
+
+def _attach_captions(job: VideoJob) -> None:
+    """Populate a transient `captions` attr (editable phrase lines) for the API:
+    the user's edited lines if present, else auto-segmented from the transcript."""
+    rec = job.recipe or {}
+    edited = rec.get("edited_captions")
+    if edited:
+        job.captions = [
+            {"text": p.get("text", ""), "start": p.get("start", 0.0), "end": p.get("end", 0.0)}
+            for p in edited
+        ]
+        return
+    tr = job.transcript or []
+    if tr:
+        wt = [WordTiming(w["word"], w["start"], w["end"]) for w in tr]
+        job.captions = [
+            {"text": p["text"], "start": p["start"], "end": p["end"]}
+            for p in segment_captions(wt)
+        ]
+    else:
+        job.captions = None
 
 
 class VideoService:
@@ -102,6 +126,10 @@ class VideoService:
             "source_video": dest,
             "language": opts.get("language", "ar"),
             "effects": [e for e in (opts.get("effects") or []) if e],
+            "reframe": bool(opts.get("reframe")),
+            "orientation": opts.get("orientation", "auto"),
+            "quality": opts.get("quality", "high"),
+            "trim_silence": bool(opts.get("trim_silence")),
             "captions": {
                 "enabled": True,
                 "style": opts.get("style", "modern_dark"),
@@ -114,7 +142,10 @@ class VideoService:
 
     async def list(self, workspace_id: str, project_id: str) -> List[VideoJob]:
         await self.projects.get_scoped(workspace_id, project_id)
-        return await self.jobs.list_for_project(project_id)
+        jobs = await self.jobs.list_for_project(project_id)
+        for j in jobs:
+            _attach_captions(j)
+        return jobs
 
     async def get_scoped(self, workspace_id: str, job_id: str) -> VideoJob:
         job = await self.jobs.get(job_id)
@@ -122,7 +153,78 @@ class VideoService:
             raise NotFoundError("Video job not found.")
         if job.workspace_id != workspace_id:
             raise ForbiddenError("This video job belongs to another workspace.")
+        _attach_captions(job)
         return job
+
+    async def submit_recaption(
+        self, workspace_id: str, project_id: str, source_job_id: str, captions: list,
+        sfx: Optional[list] = None, overlays: Optional[list] = None,
+        effects: Optional[list] = None,
+    ) -> VideoJob:
+        """Re-render a caption-upload job with the user's edited caption lines
+        (fixed words / added emoji), placed sound effects and image overlays. Reuses
+        the original uploaded video."""
+        src = await self.get_scoped(workspace_id, source_job_id)
+        rec = src.recipe or {}
+        # If the first pass cut silences, everything downstream (and the user's edited
+        # timings) is on the TRIMMED timeline — reuse that file so re-render stays synced.
+        source_video = rec.get("trimmed_source") or rec.get("source_video")
+        if not source_video or not os.path.exists(source_video):
+            raise BadRequestError("The original video is no longer available to re-caption.")
+        clean = [
+            {"text": str(c.get("text", "")).strip(),
+             "start": float(c.get("start", 0.0)), "end": float(c.get("end", 0.0))}
+            for c in captions if str(c.get("text", "")).strip()
+        ]
+        if not clean:
+            raise BadRequestError("No caption lines to render.")
+        clean_sfx = [
+            {"file": str(s.get("file", "")), "start": max(0.0, float(s.get("start", 0.0))),
+             "volume": float(s.get("volume", 1.0))}
+            for s in (sfx or []) if str(s.get("file", "")).strip()
+        ]
+        clean_overlays = [
+            {"file": str(o.get("file", "")),
+             "start": max(0.0, float(o.get("start", 0.0))),
+             "end": max(0.0, float(o.get("end", 0.0))),
+             "x": float(o.get("x", 0.5)), "y": float(o.get("y", 0.28)),
+             "width": float(o.get("width", 0.32)), "scale": float(o.get("scale", 1.0)),
+             "anim": str(o.get("anim", "pop")), "opacity": float(o.get("opacity", 1.0)),
+             "rotate": float(o.get("rotate", 0.0))}
+            for o in (overlays or []) if str(o.get("file", "")).strip()
+        ]
+        # Effects: the AI Director (or the UI) can override the effect set on re-render
+        # (e.g. apply its smart_zoom); otherwise keep whatever was chosen at upload.
+        clean_effects = (
+            [str(e).strip() for e in effects if str(e).strip()]
+            if effects is not None else rec.get("effects", [])
+        )
+        recipe = {
+            "mode": "caption_upload",
+            "source_video": source_video,
+            "language": rec.get("language", "ar"),
+            "effects": clean_effects,
+            "reframe": bool(rec.get("reframe")),
+            "orientation": rec.get("orientation", "auto"),
+            "quality": rec.get("quality", "high"),
+            "captions": rec.get("captions", {"enabled": True, "style": "modern_dark"}),
+            "edited_captions": clean,
+            "sfx_cues": clean_sfx,
+            "overlay_cues": clean_overlays,
+        }
+        return await self.jobs.add(
+            VideoJob(workspace_id=workspace_id, project_id=project_id, status="pending", recipe=recipe)
+        )
+
+    async def autodirect(self, workspace_id: str, job_id: str) -> dict:
+        """Ask the AI Director (LLM) to auto-plan sticker overlays + effects for a
+        captioned job, returning suggestions for the user to tweak on the timeline.
+        Never renders — the user reviews, then re-renders."""
+        from app.modules.video import director
+        job = await self.get_scoped(workspace_id, job_id)  # attaches job.captions
+        caps = job.captions or []
+        duration = max((float(c.get("end", 0.0)) for c in caps), default=0.0) + 1.0
+        return await director.autodirect(caps, duration)
 
     # ---------- background job ----------
     @staticmethod
@@ -210,20 +312,45 @@ class VideoService:
         os.makedirs(video_dir, exist_ok=True)
         composer = MoviePyComposer()
 
-        # 1) pull the audio track out for transcription
-        await VideoService._progress(session, job, "Extracting audio", 15)
-        audio_path = os.path.join(audio_dir, f"upload_{job.id}.mp3")
-        await asyncio.to_thread(composer.extract_audio, source, audio_path)
-        job.audio_url = _media_url(audio_path)
+        # 0) Silence auto-cut — FIRST, before transcription, so caption timings land on
+        # the trimmed timeline automatically. Upload pass only (recaption already runs
+        # on the trimmed file). Best-effort: removed=0 → we just keep the original.
+        if recipe.get("trim_silence") and not recipe.get("edited_captions") and not recipe.get("trimmed_source"):
+            await VideoService._progress(session, job, "Cutting silences", 8)
+            from app.providers.video.silence import trim_silence
+            trimmed = os.path.join(video_dir, f"trimmed_{job.id}.mp4")
+            new_src, removed = await asyncio.to_thread(
+                trim_silence, source, trimmed, quality=recipe.get("quality", "high")
+            )
+            if removed > 0:
+                source = new_src
+                recipe = {**recipe, "trimmed_source": new_src}
+                job.recipe = recipe  # persist so re-caption reuses the trimmed clip
+                await session.commit()
 
-        # 2) Whisper → word timings (the only caption source for uploaded footage)
-        await VideoService._progress(session, job, "Transcribing speech", 35)
-        words = await asyncio.to_thread(
-            WhisperTranscriber().transcribe, audio_path, recipe.get("language", "ar")
-        )
-        words_data = [{"word": w.word, "start": w.start, "end": w.end} for w in words]
-        job.transcript = words_data
-        job.voiceover_text = " ".join(w["word"] for w in words_data)
+        # Re-caption: the user edited the captions in the UI. Skip audio+Whisper
+        # entirely and burn their exact edited lines (fixed timings + emoji).
+        edited = recipe.get("edited_captions")
+        if edited:
+            await VideoService._progress(session, job, "Applying your edits", 45)
+            words_data = []
+            job.transcript = None
+            job.voiceover_text = " ".join(str(p.get("text", "")) for p in edited)
+        else:
+            # 1) pull the audio track out for transcription
+            await VideoService._progress(session, job, "Extracting audio", 15)
+            audio_path = os.path.join(audio_dir, f"upload_{job.id}.mp3")
+            await asyncio.to_thread(composer.extract_audio, source, audio_path)
+            job.audio_url = _media_url(audio_path)
+
+            # 2) Whisper → word timings (the only caption source for uploaded footage)
+            await VideoService._progress(session, job, "Transcribing speech", 35)
+            words = await asyncio.to_thread(
+                WhisperTranscriber().transcribe, audio_path, recipe.get("language", "ar")
+            )
+            words_data = [{"word": w.word, "start": w.start, "end": w.end} for w in words]
+            job.transcript = words_data
+            job.voiceover_text = " ".join(w["word"] for w in words_data)
         await VideoService._progress(session, job, "Adding captions & effects", 60)
 
         # 3) burn captions + effects onto the original video
@@ -238,12 +365,57 @@ class VideoService:
             caption_style=cap.get("style", "modern_dark"),
             words_per_phrase=cap.get("words_per_phrase", 3),
             effects=recipe.get("effects", []),
+            phrases=edited or None,
+            reframe=bool(recipe.get("reframe")),
+            orientation=recipe.get("orientation", "auto"),
+            quality=recipe.get("quality", "high"),
             on_progress=lambda fr: holder.update(frac=fr),
         ))
         while not render.done():
             await asyncio.sleep(1.5)
             await VideoService._progress(session, job, "Rendering", min(97, 60 + round(37 * holder["frac"])))
         await render  # surface any render exception
+
+        # 3b) burn placed image/sticker overlays (timeline) — animated pop/slide/etc.
+        # This re-encodes the video (compositing on top of the captions), so it must
+        # run BEFORE the sfx pass (which copies the video stream untouched).
+        from app.modules.video import overlays as ov_lib
+        from app.providers.video.overlays import render_overlays
+        ov_cues = []
+        for o in (recipe.get("overlay_cues") or []):
+            path = ov_lib.resolve(o.get("file", ""))
+            if path:
+                ov_cues.append({**o, "path": path})
+        if ov_cues:
+            await VideoService._progress(session, job, "Adding images & stickers", 96)
+            over = os.path.join(video_dir, f"captioned_{job.id}_ov.mp4")
+            holder2 = {"frac": 0.0}
+            ov_task = asyncio.create_task(asyncio.to_thread(
+                render_overlays, out_path, ov_cues, over,
+                quality=recipe.get("quality", "high"),
+                on_progress=lambda fr: holder2.update(frac=fr),
+            ))
+            while not ov_task.done():
+                await asyncio.sleep(1.5)
+                await VideoService._progress(
+                    session, job, "Adding images & stickers",
+                    min(97, 96 + round(1 * holder2["frac"])))
+            out_path = await ov_task
+
+        # 4) mix in placed sound effects (timeline) — a quick 2nd pass that copies
+        # the video and only re-encodes audio, so the burned captions stay untouched.
+        from app.modules.video import sfx as sfx_lib
+        cues = []
+        for c in (recipe.get("sfx_cues") or []):
+            path = sfx_lib.resolve(c.get("file", ""))
+            if path:
+                cues.append({"path": path, "start": float(c.get("start", 0.0)),
+                             "volume": float(c.get("volume", 1.0))})
+        if cues:
+            await VideoService._progress(session, job, "Adding sound effects", 98)
+            mixed = os.path.join(video_dir, f"captioned_{job.id}_sfx.mp4")
+            await asyncio.to_thread(composer.mix_sfx, out_path, cues, mixed)
+            out_path = mixed
 
         job.outputs = [{"format": "captioned", "url": _media_url(out_path), "path": out_path}]
         job.status = "completed"

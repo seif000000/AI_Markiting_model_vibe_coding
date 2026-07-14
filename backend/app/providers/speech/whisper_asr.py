@@ -33,6 +33,79 @@ _root = os.getenv("WHISPER_DOWNLOAD_ROOT", os.path.join("models", "whisper"))
 # Resolve a relative root against backend/ so it works from any CWD / machine.
 _MODELS_ROOT = _root if os.path.isabs(_root) else os.path.join(_BACKEND_DIR, _root)
 
+# A short primer in Egyptian colloquial biases Whisper's spelling toward the
+# dialect (ازيك/عايز/عشان/بتاع…) instead of formal MSA, and toward common
+# marketing/education vocabulary. Override per-deployment with WHISPER_PROMPT_AR.
+_EGYPTIAN_PROMPT = (
+    "ده كلام باللهجة المصرية العامية. يلا بينا نتكلم بصراحة عن الشغل والفلوس "
+    "والبيزنس والتعليم والسوشيال ميديا. إزيك عامل إيه؟ عايزين نكبّر المشروع "
+    "ونوصل للناس بالذكاء الاصطناعي."
+)
+
+
+def _initial_prompt(language: str) -> str:
+    """Dialect/vocabulary primer for Whisper. Empty for non-Arabic."""
+    override = os.getenv("WHISPER_PROMPT_AR")
+    if override is not None:
+        return override
+    return _EGYPTIAN_PROMPT if str(language).startswith("ar") else ""
+
+
+# Hints that a transcription failure was GPU-specific, so we can retry on CPU.
+_CUDA_ERR_HINTS = ("cublas", "cudnn", "cuda", "gpu", "libcu", "cufft")
+_CUDA_DLLS_REGISTERED = False
+
+
+def _register_cuda_dll_dirs() -> None:
+    """ctranslate2 needs cuBLAS + cuDNN DLLs at runtime. The `nvidia-*-cu12` pip
+    wheels drop them under site-packages/nvidia/*/bin, which is NOT on Windows'
+    default DLL search path. add_dll_directory alone isn't always honoured by the C
+    extension, so we ALSO prepend the dirs to PATH and pre-load the key DLLs by full
+    path (once loaded, ctranslate2's later `LoadLibrary("cublas64_12.dll")` finds the
+    in-memory module). No-op on non-Windows."""
+    global _CUDA_DLLS_REGISTERED
+    if _CUDA_DLLS_REGISTERED or os.name != "nt":
+        return
+    try:
+        import glob
+        import site
+
+        roots = list(site.getsitepackages())
+        try:
+            roots.append(site.getusersitepackages())
+        except Exception:  # noqa: BLE001
+            pass
+        bin_dirs: List[str] = []
+        for sp in roots:
+            for d in glob.glob(os.path.join(sp, "nvidia", "*", "bin")):
+                if os.path.isdir(d) and d not in bin_dirs:
+                    bin_dirs.append(d)
+        for d in bin_dirs:
+            try:
+                os.add_dll_directory(d)  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001
+                pass
+            os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+        # Pre-load in dependency order: cublasLt before cublas; cudnn last.
+        import ctypes
+
+        preferred = ["cublasLt64_12.dll", "cublas64_12.dll", "cudnn64_9.dll"]
+        seen = set()
+        for name in preferred:
+            for d in bin_dirs:
+                p = os.path.join(d, name)
+                if os.path.exists(p) and p not in seen:
+                    seen.add(p)
+                    try:
+                        ctypes.WinDLL(p)  # type: ignore[attr-defined]
+                    except Exception:  # noqa: BLE001
+                        pass
+        if bin_dirs:
+            logger.info("Registered %d CUDA DLL dir(s) for whisper GPU.", len(bin_dirs))
+    except Exception:  # noqa: BLE001
+        pass
+    _CUDA_DLLS_REGISTERED = True
+
 
 class WhisperTranscriber:
     name = "whisper"
@@ -46,18 +119,20 @@ class WhisperTranscriber:
         )
 
     # ---- backend loaders -------------------------------------------------
-    def _load_faster(self):
-        key = ("faster", self.model_size, self.device, self.compute_type)
+    def _load_faster(self, device: str, compute: str):
+        key = ("faster", self.model_size, device, compute)
         if key in _MODEL_CACHE:
             return _MODEL_CACHE[key]
+        if device == "cuda":
+            _register_cuda_dll_dirs()
         from faster_whisper import WhisperModel  # lazy
         os.makedirs(_MODELS_ROOT, exist_ok=True)
         logger.info(
             "Loading faster-whisper '%s' (device=%s, compute=%s) from %s...",
-            self.model_size, self.device, self.compute_type, _MODELS_ROOT,
+            self.model_size, device, compute, _MODELS_ROOT,
         )
         model = WhisperModel(
-            self.model_size, device=self.device, compute_type=self.compute_type,
+            self.model_size, device=device, compute_type=compute,
             download_root=_MODELS_ROOT,
         )
         _MODEL_CACHE[key] = model
@@ -90,20 +165,53 @@ class WhisperTranscriber:
         return self._transcribe_openai(audio_path, language)
 
     def _transcribe_faster(self, audio_path: str, language: str) -> List[WordTiming]:
-        model = self._load_faster()
         try:
-            segments, _info = model.transcribe(
-                audio_path, language=language, word_timestamps=True,
-            )
-            words: List[WordTiming] = []
-            for segment in segments:  # generator — realizes the work here
-                for w in (segment.words or []):
-                    text = (w.word or "").strip()
-                    if text:
-                        words.append(WordTiming(word=text, start=float(w.start), end=float(w.end)))
-            return words
+            return self._run_faster(self.device, self.compute_type, audio_path, language)
         except Exception as exc:  # noqa: BLE001
+            msg = str(exc).lower()
+            # GPU missing its CUDA libs (or no GPU) → transparently retry on CPU so a
+            # render never dies just because this machine can't do CUDA.
+            if self.device == "cuda" and any(h in msg for h in _CUDA_ERR_HINTS):
+                logger.warning("Whisper GPU path failed (%s); retrying on CPU int8.", exc)
+                try:
+                    return self._run_faster("cpu", "int8", audio_path, language)
+                except Exception as exc2:  # noqa: BLE001
+                    raise ProviderError(f"Whisper transcription failed: {exc2}") from exc2
             raise ProviderError(f"Whisper transcription failed: {exc}") from exc
+
+    def _run_faster(self, device: str, compute: str, audio_path: str, language: str) -> List[WordTiming]:
+        model = self._load_faster(device, compute)
+        # Tuned decoding — the defaults are why Arabic came out wrong:
+        #  • vad_filter (Silero VAD) strips silence → kills hallucinated phrases on
+        #    non-speech, the #1 source of junk Arabic captions.
+        #  • condition_on_previous_text=False stops one wrong word from poisoning the
+        #    rest of the clip (Whisper's notorious Arabic repetition loops).
+        #  • temperature ladder retries a bad segment instead of emitting garbage.
+        #  • initial_prompt biases spelling toward Egyptian colloquial.
+        opts = dict(
+            language=language,
+            task="transcribe",
+            word_timestamps=True,
+            beam_size=int(os.getenv("WHISPER_BEAM", "5")),
+            temperature=[0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+            vad_filter=os.getenv("WHISPER_VAD", "1") not in ("0", "false", "False"),
+            vad_parameters={"min_silence_duration_ms": 400},
+            condition_on_previous_text=False,
+            no_speech_threshold=0.6,
+            compression_ratio_threshold=2.4,
+            log_prob_threshold=-1.0,
+        )
+        prompt = _initial_prompt(language)
+        if prompt:
+            opts["initial_prompt"] = prompt
+        segments, _info = model.transcribe(audio_path, **opts)
+        words: List[WordTiming] = []
+        for segment in segments:  # generator — the real work (encode) happens here
+            for w in (segment.words or []):
+                text = (w.word or "").strip()
+                if text:
+                    words.append(WordTiming(word=text, start=float(w.start), end=float(w.end)))
+        return words
 
     def _transcribe_openai(self, audio_path: str, language: str) -> List[WordTiming]:
         model = self._load_openai()

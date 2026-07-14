@@ -13,10 +13,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+import asyncio
+
 from app import __version__
 from app.api import api_router
 from app.core.config import settings
-from app.core.database import create_all
+from app.core.database import (
+    create_all,
+    reset_orphaned_seo_engine_runs,
+    reset_orphaned_video_jobs,
+)
 from app.core.errors import AppError
 from app.core.ffmpeg import ensure_ffmpeg_on_path
 from app.core.logging import configure_logging, get_logger
@@ -35,9 +41,37 @@ async def lifespan(app: FastAPI):
     if settings.db_auto_create:
         await create_all()
         logger.info("Database tables ensured (db_auto_create=True).")
+    # A reload/crash leaves in-flight render jobs frozen at their last percent — no
+    # worker is running them anymore. Mark them failed so the UI frees up.
+    try:
+        n = await reset_orphaned_video_jobs()
+        if n:
+            logger.warning("Reset %d orphaned video job(s) to 'failed' on startup.", n)
+        m = await reset_orphaned_seo_engine_runs()
+        if m:
+            logger.warning("Reset %d orphaned SEO-engine run(s) to 'failed' on startup.", m)
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not reset orphaned jobs (continuing).")
     logger.info("Default LLM provider: %s (fallback: %s)",
                 settings.default_llm_provider, settings.llm_fallback_provider)
+
+    # Continuous SEO/GEO autopilot — an in-process scheduler that runs due cycles.
+    scheduler_stop: asyncio.Event = asyncio.Event()
+    scheduler_task = None
+    if settings.seo_engine_scheduler:
+        from app.modules.seo_engine.scheduler import scheduler_loop
+        scheduler_task = asyncio.create_task(scheduler_loop(scheduler_stop))
+    else:
+        logger.info("SEO autopilot scheduler disabled (seo_engine_scheduler=False).")
+
     yield
+
+    if scheduler_task is not None:
+        scheduler_stop.set()
+        try:
+            await asyncio.wait_for(scheduler_task, timeout=5)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            scheduler_task.cancel()
     logger.info("Shutting down.")
 
 

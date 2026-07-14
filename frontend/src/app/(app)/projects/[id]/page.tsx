@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { ArrowLeft, Gauge, Globe, PenLine, Play, Radar, Search, Share2, Video } from "lucide-react";
+import { ArrowLeft, Bot, Gauge, Globe, PenLine, Play, Radar, Search, Share2, Video } from "lucide-react";
 import { api, ApiError, type CrawlRun, type KeywordCluster, type Project } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -12,9 +12,10 @@ import { ContentTab } from "@/components/content-tab";
 import { VideoTab } from "@/components/video-tab";
 import { SocialTab } from "@/components/social-tab";
 import { CompetitorTab } from "@/components/competitor-tab";
+import { SeoEngineTab } from "@/components/seo-engine-tab";
 import { cn } from "@/lib/utils";
 
-type Tab = "analyze" | "seo" | "content" | "social" | "video" | "competitors";
+type Tab = "analyze" | "seo" | "engine" | "content" | "social" | "video" | "competitors";
 
 export default function ProjectDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -59,6 +60,7 @@ export default function ProjectDetailPage() {
       <div className="flex gap-1 overflow-x-auto border-b border-border">
         <TabButton icon={<Gauge className="h-4 w-4" />} label="Website Analysis" active={tab === "analyze"} onClick={() => setTab("analyze")} />
         <TabButton icon={<Search className="h-4 w-4" />} label="SEO" active={tab === "seo"} onClick={() => setTab("seo")} />
+        <TabButton icon={<Bot className="h-4 w-4" />} label="Autopilot" active={tab === "engine"} onClick={() => setTab("engine")} />
         <TabButton icon={<PenLine className="h-4 w-4" />} label="Content" active={tab === "content"} onClick={() => setTab("content")} />
         <TabButton icon={<Share2 className="h-4 w-4" />} label="Social" active={tab === "social"} onClick={() => setTab("social")} />
         <TabButton icon={<Video className="h-4 w-4" />} label="Video Studio" active={tab === "video"} onClick={() => setTab("video")} />
@@ -67,6 +69,7 @@ export default function ProjectDetailPage() {
 
       {tab === "analyze" && <AnalyzeTab project={project} />}
       {tab === "seo" && <SeoTab project={project} />}
+      {tab === "engine" && <SeoEngineTab project={project} />}
       {tab === "content" && <ContentTab project={project} />}
       {tab === "social" && <SocialTab project={project} />}
       {tab === "video" && <VideoTab project={project} />}

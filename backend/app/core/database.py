@@ -50,6 +50,67 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
             raise
 
 
+async def reset_orphaned_video_jobs() -> int:
+    """On startup, no render is actually running yet — any video job still marked
+    'running'/'processing'/'queued' is a leftover from a crash or reload and would
+    otherwise sit at its last percent forever. Flip them to 'failed' so the UI frees
+    up and the user can retry. Returns how many were reset."""
+    from sqlalchemy import text
+
+    async with engine.begin() as conn:
+        rows = await conn.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='video_jobs'"
+        ) if settings.is_sqlite else None
+        if settings.is_sqlite and not rows.fetchall():
+            return 0
+        result = await conn.execute(
+            text(
+                "UPDATE video_jobs SET status='failed', "
+                "stage='Interrupted', "
+                "error=COALESCE(error, 'Server restarted while rendering — please retry.') "
+                "WHERE status IN ('running', 'processing', 'queued')"
+            )
+        )
+        return result.rowcount or 0
+
+
+async def reset_orphaned_seo_engine_runs() -> int:
+    """Same idea as the video-job reset: any SEO-engine run still 'running' on boot
+    is a leftover from a crash/reload (the in-process scheduler died with it). Flip
+    it to 'failed' and free the config so the autopilot can fire again. Returns the
+    count reset."""
+    from sqlalchemy import text
+
+    async with engine.begin() as conn:
+        if settings.is_sqlite:
+            rows = await conn.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='seo_engine_runs'"
+            )
+            if not rows.fetchall():
+                return 0
+        result = await conn.execute(
+            text(
+                "UPDATE seo_engine_runs SET status='failed', stage='Interrupted', "
+                "error=COALESCE(error, 'Server restarted mid-cycle — will retry on schedule.') "
+                "WHERE status IN ('running', 'pending')"
+            )
+        )
+        # Free any config stuck 'running' so the scheduler doesn't skip it forever.
+        if settings.is_sqlite:
+            cfg = await conn.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='seo_engine_configs'"
+            )
+            if cfg.fetchall():
+                await conn.execute(
+                    text("UPDATE seo_engine_configs SET status='idle' WHERE status='running'")
+                )
+        else:
+            await conn.execute(
+                text("UPDATE seo_engine_configs SET status='idle' WHERE status='running'")
+            )
+        return result.rowcount or 0
+
+
 async def create_all() -> None:
     """Dev-only convenience to create tables without running Alembic."""
     # Import models so they register on Base.metadata before create_all.

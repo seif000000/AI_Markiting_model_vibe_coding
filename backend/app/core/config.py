@@ -70,6 +70,12 @@ class Settings(BaseSettings):
     # ---- Storage ----
     storage_dir: str = "storage"
 
+    # ---- Continuous SEO/GEO engine (autopilot) ----
+    # The in-process scheduler runs due autopilots on this cadence. Set the flag
+    # False to disable the recurring loop entirely (manual runs still work).
+    seo_engine_scheduler: bool = True
+    seo_engine_tick_seconds: int = 60
+
     @property
     def is_sqlite(self) -> bool:
         return self.database_url.startswith("sqlite")

@@ -38,9 +38,19 @@ backend/venv/
 backend/storage/
 storage/
 # ── Whisper model weights (huge, ~1.5GB — re-downloaded on first run) ──
-backend/models/
+# Ignore model subdirs (whisper etc.) via a wildcard so we can still re-include
+# the tiny YuNet face model below (git can't un-ignore under a fully-excluded dir).
+backend/models/*
+# …but DO ship the tiny YuNet face model (232KB) so auto-reframe works on a
+# fresh clone with no download step (it has no auto-fetch like Whisper does).
+!backend/models/face/
+!backend/models/face/**
 # legacy prototype output (kept out if regenerated)
 backend/static/
+# MoviePy temp artifacts + stray renders that leak to the backend root (real
+# outputs live under storage/ which is already ignored)
+*TEMP_MPY_*
+backend/captioned_*.mp4
 
 # ── Tests / coverage / type caches ─────────────────────────
 .pytest_cache/

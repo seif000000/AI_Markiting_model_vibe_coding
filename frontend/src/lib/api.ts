@@ -189,7 +189,70 @@ export interface VideoJob {
   voiceover_text: string | null;
   outputs: VideoOutput[] | null;
   audio_url: string | null;
+  captions: CaptionLine[] | null;
 }
+
+export interface CaptionLine {
+  text: string;
+  start: number;
+  end: number;
+}
+
+export interface SfxItem {
+  id: string;
+  name: string;
+  url: string;
+  duration: number;
+  builtin: boolean;
+}
+
+export interface SfxCue {
+  file: string;
+  start: number;
+  volume: number;
+}
+
+export interface OverlayItem {
+  id: string;
+  name: string;
+  url: string;
+  builtin: boolean;
+}
+
+/** One animated image/sticker on the timeline. x/y/width are fractions of the
+ *  frame (0..1) so a placement survives any output size. */
+export interface OverlayCue {
+  file: string;
+  start: number;
+  end: number;
+  x: number;
+  y: number;
+  width: number;
+  scale: number;
+  anim: string;
+  opacity: number;
+  rotate: number;
+}
+
+/** One overlay the AI Director suggests — an OverlayCue enriched with the sticker's
+ *  display name/url + a short reason, ready to drop onto the timeline. */
+export interface AutodirectOverlay extends OverlayCue {
+  name: string;
+  url: string;
+  reason?: string;
+}
+
+export const OVERLAY_ANIMATIONS = [
+  { value: "pop", label: "بوب (تكبير)" },
+  { value: "fade", label: "ظهور تدريجي" },
+  { value: "slide-up", label: "طلوع من تحت" },
+  { value: "slide-down", label: "نزول من فوق" },
+  { value: "slide-left", label: "دخول من اليمين" },
+  { value: "slide-right", label: "دخول من الشمال" },
+  { value: "bounce", label: "نطّة" },
+  { value: "shake", label: "اهتزاز" },
+  { value: "none", label: "بدون حركة" },
+] as const;
 
 export interface VideoRecipe {
   script: string;
@@ -211,6 +274,110 @@ export interface SocialPost {
   cta: string | null;
   image_prompt: string | null;
   status: string;
+}
+
+// ---------- Continuous SEO/GEO engine (autopilot) ----------
+export interface SeoEngineConfig {
+  id: string;
+  project_id: string;
+  enabled: boolean;
+  interval_hours: number;
+  target_url: string | null;
+  max_pages: number;
+  keywords: string[];
+  geo_queries: string[];
+  auto_content: boolean;
+  status: string;
+  last_run_at: string | null;
+  next_run_at: string | null;
+  last_run_id: string | null;
+}
+
+export interface KeywordRank {
+  keyword: string;
+  score: number;
+  page: string | null;
+  signals?: Record<string, unknown>;
+  reason: string;
+}
+
+export interface ContentTask {
+  url: string;
+  issue: string;
+  action: string;
+  new_title?: string;
+  new_meta?: string;
+  additions?: string[];
+  priority?: number;
+}
+
+export interface GeoResultItem {
+  query: string;
+  mentioned: boolean;
+  competitors: string[];
+  answer_excerpt: string;
+  answered: boolean;
+}
+
+export interface SeoEngineReport {
+  target: string;
+  audit: {
+    overall_score: number | null;
+    grade: string | null;
+    scores: Record<string, number>;
+    stats: Record<string, number | string>;
+    issues: AnalysisIssue[];
+    pages_crawled: number | null;
+    broken_links: { url: string; status: number; found_on: string }[];
+  };
+  keyword_ranks: KeywordRank[];
+  content_tasks: ContentTask[];
+  link_suggestions: Record<string, unknown>;
+  geo: {
+    geo_score: number | null;
+    mentioned: number;
+    total: number;
+    results: GeoResultItem[];
+    competitor_hits: Record<string, number>;
+    engine: string;
+  };
+  deltas: {
+    first_run: boolean;
+    overall_delta?: number | null;
+    geo_delta?: number | null;
+    keyword_deltas?: { keyword: string; delta: number }[];
+  };
+}
+
+export interface SeoEngineRun {
+  id: string;
+  project_id: string;
+  trigger: string;
+  status: "pending" | "running" | "completed" | "failed";
+  progress: number;
+  stage: string | null;
+  error: string | null;
+  overall_score: number | null;
+  geo_score: number | null;
+  report?: SeoEngineReport | null;
+  created_at: string;
+}
+
+export interface SeoEngineRunSummary {
+  id: string;
+  trigger: string;
+  status: "pending" | "running" | "completed" | "failed";
+  progress: number;
+  stage: string | null;
+  overall_score: number | null;
+  geo_score: number | null;
+  created_at: string;
+}
+
+export interface SeoEngineTrends {
+  points: { at: string; overall_score: number | null; geo_score: number | null }[];
+  keyword_series: Record<string, { at: string; score: number }[]>;
+  latest: SeoEngineRun | null;
 }
 
 export interface CompetitorResult {
@@ -280,6 +447,49 @@ export const api = {
   listVideoJobs: (projectId: string) => request<VideoJob[]>(`/projects/${projectId}/video/jobs`),
   getVideoJob: (projectId: string, jobId: string) =>
     request<VideoJob>(`/projects/${projectId}/video/jobs/${jobId}`),
+  recaptionVideo: (
+    projectId: string,
+    jobId: string,
+    captions: CaptionLine[],
+    sfx: SfxCue[] = [],
+    overlays: OverlayCue[] = [],
+    effects?: string[],
+  ) =>
+    request<VideoJob>(`/projects/${projectId}/video/jobs/${jobId}/recaption`, {
+      method: "POST",
+      body: JSON.stringify({ captions, sfx, overlays, ...(effects ? { effects } : {}) }),
+    }),
+  listSfx: (projectId: string) => request<{ sfx: SfxItem[] }>(`/projects/${projectId}/video/sfx`),
+  uploadSfx: (projectId: string, form: FormData) =>
+    request<SfxItem>(`/projects/${projectId}/video/sfx`, { method: "POST", body: form }),
+  listOverlays: (projectId: string) =>
+    request<{ overlays: OverlayItem[] }>(`/projects/${projectId}/video/overlays`),
+  uploadOverlay: (projectId: string, form: FormData) =>
+    request<OverlayItem>(`/projects/${projectId}/video/overlays`, { method: "POST", body: form }),
+  // AI Director: the LLM reads the transcript and suggests sticker overlays (+ smart
+  // zoom) placed on the timeline for the user to tweak, then re-render.
+  autodirect: (projectId: string, jobId: string) =>
+    request<{ overlays: AutodirectOverlay[]; effects: string[] }>(
+      `/projects/${projectId}/video/jobs/${jobId}/autodirect`,
+      { method: "POST" },
+    ),
+
+  // continuous SEO/GEO engine (autopilot)
+  getSeoEngineConfig: (projectId: string) =>
+    request<SeoEngineConfig>(`/projects/${projectId}/seo-engine/config`),
+  updateSeoEngineConfig: (projectId: string, body: Partial<SeoEngineConfig>) =>
+    request<SeoEngineConfig>(`/projects/${projectId}/seo-engine/config`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  runSeoEngine: (projectId: string) =>
+    request<SeoEngineRun>(`/projects/${projectId}/seo-engine/run`, { method: "POST" }),
+  listSeoEngineRuns: (projectId: string) =>
+    request<SeoEngineRunSummary[]>(`/projects/${projectId}/seo-engine/runs`),
+  getSeoEngineRun: (projectId: string, runId: string) =>
+    request<SeoEngineRun>(`/projects/${projectId}/seo-engine/runs/${runId}`),
+  seoEngineTrends: (projectId: string) =>
+    request<SeoEngineTrends>(`/projects/${projectId}/seo-engine/trends`),
 
   // social
   generateSocial: (
@@ -346,5 +556,6 @@ export const CAPTION_STYLES = [
 
 // Effects applied when captioning an uploaded video.
 export const VIDEO_EFFECTS = [
+  { value: "smart", label: "Smart zoom (punch on emphasis)" },
   { value: "zoom", label: "Slow zoom (Ken Burns)" },
 ];

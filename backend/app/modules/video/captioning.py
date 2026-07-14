@@ -20,20 +20,92 @@ FILLER_WORDS = {
 }
 
 
+_SENTENCE_END = tuple(".؟!?…")
+_CLAUSE_END = tuple("،؛,:")
+
+
+def _mk_phrase(chunk: List[WordTiming]) -> Dict:
+    return {
+        "text": " ".join(w.word for w in chunk).strip(),
+        "start": round(chunk[0].start, 3),
+        "end": round(chunk[-1].end, 3),
+        # Per-word timings kept so the renderer can karaoke-highlight each word as
+        # it's spoken (the ASS \kf sweep). Empty-safe for callers that ignore it.
+        "words": [
+            {"word": w.word, "start": round(w.start, 3), "end": round(w.end, 3)}
+            for w in chunk
+        ],
+    }
+
+
+def segment_captions(
+    words: List[WordTiming],
+    *,
+    max_words: int = 5,
+    max_chars: int = 42,
+    max_dur: float = 2.6,
+    min_dur: float = 0.5,
+    gap_split: float = 0.35,
+) -> List[Dict]:
+    """Reels/TikTok-grade caption segmentation.
+
+    Splits on the strongest available cue in priority order: sentence punctuation →
+    a speech pause (word gap) → length limits (words/chars/duration). This keeps
+    phrases semantically whole and readable instead of chopping blindly every N
+    words. Single-word orphans are merged back so no caption is one lonely word.
+    """
+    if not words:
+        return []
+    segs: List[List[WordTiming]] = []
+    cur: List[WordTiming] = []
+    for w in words:
+        if cur:
+            gap = w.start - cur[-1].end
+            chars = sum(len(x.word) + 1 for x in cur) + len(w.word)
+            dur = w.end - cur[0].start
+            prev = cur[-1].word.rstrip()
+            hard = prev.endswith(_SENTENCE_END)
+            soft = (
+                gap >= gap_split
+                or len(cur) >= max_words
+                or chars > max_chars
+                or dur > max_dur
+                or prev.endswith(_CLAUSE_END)
+            )
+            if hard or soft:
+                segs.append(cur)
+                cur = []
+        cur.append(w)
+    if cur:
+        segs.append(cur)
+
+    # Merge one-word orphans / too-short flashes into the shorter neighbour so no
+    # caption is a single lonely word or blinks past faster than it can be read.
+    i = 0
+    while i < len(segs):
+        seg = segs[i]
+        too_short = (seg[-1].end - seg[0].start) < min_dur
+        orphan = len(seg) == 1
+        if (orphan or too_short) and len(segs) > 1:
+            prev_len = len(segs[i - 1]) if i > 0 else 1e9
+            next_len = len(segs[i + 1]) if i + 1 < len(segs) else 1e9
+            if i > 0 and prev_len <= next_len:
+                segs[i - 1] = segs[i - 1] + seg
+                segs.pop(i)
+                continue
+            if i + 1 < len(segs):
+                segs[i + 1] = seg + segs[i + 1]
+                segs.pop(i)
+                continue
+        i += 1
+
+    return [_mk_phrase(s) for s in segs]
+
+
 def group_into_phrases(words: List[WordTiming], words_per_phrase: int = 3) -> List[Dict]:
-    phrases: List[Dict] = []
-    if words_per_phrase < 1:
-        words_per_phrase = 1
-    for i in range(0, len(words), words_per_phrase):
-        chunk = words[i : i + words_per_phrase]
-        if not chunk:
-            continue
-        phrases.append({
-            "text": " ".join(w.word for w in chunk).strip(),
-            "start": round(chunk[0].start, 3),
-            "end": round(chunk[-1].end, 3),
-        })
-    return phrases
+    """Backwards-compatible entry point. Now delegates to the smart segmenter, using
+    words_per_phrase as the max-words cap (kept for callers/tests that pass it)."""
+    return segment_captions(words, max_words=max(1, words_per_phrase + 2))
 
 
 def detect_silence_gaps(words: List[WordTiming], min_gap: float = 0.6) -> List[Dict]:

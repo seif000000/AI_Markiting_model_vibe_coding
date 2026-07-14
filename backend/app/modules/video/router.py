@@ -9,7 +9,7 @@ from app.core.database import get_db
 from app.core.security import Role
 from app.modules.auth.deps import AuthContext, get_current_context, require_role
 from app.modules.video.formats import PLATFORM_ALIASES, SUPPORTED
-from app.modules.video.schemas import VideoJobOut, VideoRecipe
+from app.modules.video.schemas import RecaptionRequest, VideoJobOut, VideoRecipe
 from app.modules.video.service import VideoService
 
 router = APIRouter(prefix="/projects/{project_id}/video", tags=["video"])
@@ -48,7 +48,11 @@ async def upload_video_for_captions(
     style: str = Form("modern_dark"),
     words_per_phrase: int = Form(3),
     language: str = Form("ar"),
-    effects: str = Form("", description="Comma-separated effects, e.g. 'zoom'"),
+    effects: str = Form("", description="Comma-separated effects: 'zoom', 'smart'"),
+    reframe: bool = Form(False, description="Auto-crop landscape → vertical 9:16, tracking the speaker's face"),
+    orientation: str = Form("auto", description="Rotation fix: 'auto', 'none', 'cw', 'ccw', '180'"),
+    quality: str = Form("high", description="Export quality: 'high' (native res, best) or 'fast'"),
+    trim_silence: bool = Form(False, description="Auto-cut long silent gaps to tighten the pace"),
     ctx: AuthContext = Depends(require_role(Role.EDITOR)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -62,7 +66,94 @@ async def upload_video_for_captions(
             "words_per_phrase": words_per_phrase,
             "language": language,
             "effects": [e.strip() for e in effects.split(",") if e.strip()],
+            "reframe": reframe,
+            "orientation": orientation,
+            "quality": quality,
+            "trim_silence": trim_silence,
         },
+    )
+    await db.commit()
+    background.add_task(VideoService.run_job, job.id)
+    response.headers["Location"] = f"/api/v1/projects/{project_id}/video/jobs/{job.id}"
+    return job
+
+
+@router.get("/sfx")
+async def list_sfx(
+    project_id: str,
+    ctx: AuthContext = Depends(get_current_context),
+):
+    """The sound-effects library (starter pack + user uploads) for the timeline."""
+    from app.modules.video import sfx as sfx_lib
+    return {"sfx": sfx_lib.list_sfx()}
+
+
+@router.post("/sfx", status_code=201)
+async def upload_sfx(
+    project_id: str,
+    file: UploadFile = File(..., description="A sound effect (wav/mp3/m4a/aac/ogg)"),
+    ctx: AuthContext = Depends(require_role(Role.EDITOR)),
+):
+    """Add your own sound effect to the library."""
+    from app.modules.video import sfx as sfx_lib
+    data = await file.read()
+    return sfx_lib.save_upload(getattr(file, "filename", "") or "sfx.wav", data)
+
+
+@router.get("/overlays")
+async def list_overlays(
+    project_id: str,
+    ctx: AuthContext = Depends(get_current_context),
+):
+    """The image/sticker overlay library (starter pack + user uploads)."""
+    from app.modules.video import overlays as ov_lib
+    return {"overlays": ov_lib.list_overlays()}
+
+
+@router.post("/overlays", status_code=201)
+async def upload_overlay(
+    project_id: str,
+    file: UploadFile = File(..., description="An image/sticker (png/webp/jpg/gif)"),
+    ctx: AuthContext = Depends(require_role(Role.EDITOR)),
+):
+    """Add your own image/sticker to the overlay library."""
+    from app.modules.video import overlays as ov_lib
+    data = await file.read()
+    return ov_lib.save_upload(getattr(file, "filename", "") or "image.png", data)
+
+
+@router.post("/jobs/{job_id}/autodirect")
+async def autodirect_job(
+    project_id: str,
+    job_id: str,
+    ctx: AuthContext = Depends(require_role(Role.EDITOR)),
+    db: AsyncSession = Depends(get_db),
+):
+    """AI Director: the LLM reads the transcript and suggests sticker overlays (+ smart
+    zoom) placed on the timeline. Returns suggestions for the user to tweak, then
+    re-render. Does not render."""
+    return await VideoService(db).autodirect(ctx.workspace_id, job_id)
+
+
+@router.post("/jobs/{job_id}/recaption", response_model=VideoJobOut, status_code=202)
+async def recaption_video_job(
+    project_id: str,
+    job_id: str,
+    req: RecaptionRequest,
+    background: BackgroundTasks,
+    response: Response,
+    ctx: AuthContext = Depends(require_role(Role.EDITOR)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Re-burn edited caption lines (fixed words / emoji) + placed sound effects onto
+    the original video."""
+    service = VideoService(db)
+    job = await service.submit_recaption(
+        ctx.workspace_id, project_id, job_id,
+        [c.model_dump() for c in req.captions],
+        sfx=[s.model_dump() for s in req.sfx],
+        overlays=[o.model_dump() for o in req.overlays],
+        effects=req.effects,
     )
     await db.commit()
     background.add_task(VideoService.run_job, job.id)
