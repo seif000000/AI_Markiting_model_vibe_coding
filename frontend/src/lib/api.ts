@@ -2,7 +2,19 @@
 // Reads the JWT from localStorage and attaches it; surfaces the backend's
 // structured { error: { code, message } } envelope as thrown ApiError.
 
-const BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/api/v1";
+// Default to a RELATIVE base ("/api/v1") so the app always calls its own origin,
+// which the Next.js proxy forwards to the backend. This is correct in dev, in the
+// production single-origin build, and behind the public tunnel — and it can never
+// try to reach an absolute "localhost:8000" from someone else's browser. A real
+// NEXT_PUBLIC_API_URL still overrides it when explicitly set.
+const RAW_BASE = process.env.NEXT_PUBLIC_API_URL || "/api/v1";
+// Guard against a broken build-time value. On Windows, running `next build` under
+// Git Bash (MSYS2) rewrites a leading "/api/v1" into a filesystem path like
+// "C:/Program Files/Git/api/v1" — which would make EVERY fetch throw a network
+// error. Accept only a same-origin relative base or a real http(s):// URL;
+// anything else (a mangled path) falls back to the correct relative default.
+const BASE =
+  RAW_BASE.startsWith("/") || /^https?:\/\//i.test(RAW_BASE) ? RAW_BASE : "/api/v1";
 // Origin of the backend (strip the /api/v1 suffix) — used to resolve /media URLs.
 export const API_ORIGIN = BASE.replace(/\/api\/v\d+\/?$/, "");
 export const mediaUrl = (path: string) => (path.startsWith("http") ? path : `${API_ORIGIN}${path}`);
@@ -75,7 +87,7 @@ async function request<T>(path: string, options: RequestInit = {}, _retried = fa
   try {
     res = await fetch(`${BASE}${path}`, { ...options, headers });
   } catch {
-    throw new ApiError("Can't reach the server. Is the backend running on :8000?", "network");
+    throw new ApiError("تعذّر الوصول للسيرفر. حدّث الصفحة (Ctrl+Shift+R) وحاول تاني.", "network");
   }
 
   // Expired/invalid access token — try to refresh once, then replay the request.

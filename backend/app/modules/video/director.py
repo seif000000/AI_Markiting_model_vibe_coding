@@ -12,7 +12,8 @@ shows "no suggestions" rather than failing.
 """
 from __future__ import annotations
 
-from typing import List
+import asyncio
+from typing import Dict, List, Optional
 
 from app.core.json_utils import extract_json
 from app.core.logging import get_logger
@@ -20,6 +21,66 @@ from app.modules.video import overlays as ov_lib
 from app.providers.llm.gateway import get_llm_gateway
 
 logger = get_logger(__name__)
+
+# ── LLM refinement of the deterministic content profile ─────────────────────
+# The free analyzer (analysis.py) always produces a profile; when an LLM key IS
+# configured, this lets the model confirm/correct it and nudge a few knobs to match
+# the content's real intent — richer than keyword matching alone. Best-effort with a
+# short timeout, so a dead/absent key just leaves the free profile untouched.
+_REFINE_SYSTEM = (
+    "You are a professional short-form (Reels/TikTok) video editor. You are given the "
+    "Arabic transcript of a clip and a DETECTED edit profile. Confirm it or correct it, "
+    "and optionally fine-tune a couple of knobs to fit the content's real intent.\n"
+    "Allowed profile: educational | promo | hype | talk\n"
+    "Allowed music_mood: calm | neutral | upbeat\n"
+    "Allowed caption_style: bold_yellow | modern_dark | clean_white\n"
+    "Return ONLY JSON, omitting any field you don't want to change, no prose:\n"
+    '{"profile":"...","music_mood":"...","caption_style":"...","cta_stickers":true}'
+)
+
+
+async def refine_params(
+    words: List[Dict], profile: str, params: Dict, *, timeout: float = 15.0
+) -> Optional[Dict]:
+    """Ask the LLM to review the detected profile and return param OVERRIDES (or None).
+
+    Never raises and never blocks long: on no key / dead key / junk it returns None and
+    the caller keeps the deterministic profile. When the model corrects the profile we
+    adopt that profile's full recipe, then apply any specific knob it set.
+    """
+    text = " ".join(str(w.get("word", "")) for w in (words or [])).strip()[:1200]
+    if not text:
+        return None
+    user = f"DETECTED PROFILE: {profile}\n\nTRANSCRIPT:\n{text}"
+    try:
+        res = await asyncio.wait_for(
+            get_llm_gateway().prompt(user, system=_REFINE_SYSTEM, temperature=0.2),
+            timeout=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001 — no key / timeout / provider error
+        logger.info("refine_params skipped (%s)", exc)
+        return None
+    data = extract_json(getattr(res, "text", ""), default={}) or {}
+    if not isinstance(data, dict):
+        return None
+
+    from app.modules.video.analysis import PROFILES
+    out: Dict = {}
+    new_profile = str(data.get("profile", "")).strip().lower()
+    if new_profile in PROFILES and new_profile != profile:
+        out.update(PROFILES[new_profile])            # adopt the corrected recipe
+    mood = str(data.get("music_mood", "")).strip().lower()
+    if mood in ("calm", "neutral", "upbeat"):
+        out["music_mood"] = mood
+    style = str(data.get("caption_style", "")).strip().lower()
+    if style in ("bold_yellow", "modern_dark", "clean_white"):
+        out["caption_style"] = style
+    if isinstance(data.get("cta_stickers"), bool):
+        out["cta_stickers"] = data["cta_stickers"]
+    if out:
+        logger.info("LLM refined montage profile '%s' → %s", profile, {k: out[k] for k in out if k in
+                    ("music_mood", "caption_style", "cta_stickers")} or "profile-swap")
+    return out or None
 
 _SYSTEM = (
     "You are a professional short-form (Reels/TikTok) video editor. You are given the "

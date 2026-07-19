@@ -53,11 +53,14 @@ async def upload_video_for_captions(
     orientation: str = Form("auto", description="Rotation fix: 'auto', 'none', 'cw', 'ccw', '180'"),
     quality: str = Form("high", description="Export quality: 'high' (native res, best) or 'fast'"),
     trim_silence: bool = Form(False, description="Auto-cut long silent gaps to tighten the pace"),
+    auto_montage: bool = Form(False, description="One-click pro montage: silence-cut + punch-in zoom + bold captions + keyword pops + auto SFX + music bed"),
+    music: bool = Form(True, description="Add a background-music bed (auto-ducked under the voice). Applies in auto-montage or on its own"),
     ctx: AuthContext = Depends(require_role(Role.EDITOR)),
     db: AsyncSession = Depends(get_db),
 ):
     """Upload a real video (e.g. a teacher's clip) → auto-transcribe → burn animated
-    captions + optional effects onto it. 202 + job id; poll GET /jobs/{id}."""
+    captions + optional effects onto it. With `auto_montage=true` it applies the full
+    professional edit automatically. 202 + job id; poll GET /jobs/{id}."""
     service = VideoService(db)
     job = await service.submit_upload(
         ctx.workspace_id, project_id, file,
@@ -70,6 +73,8 @@ async def upload_video_for_captions(
             "orientation": orientation,
             "quality": quality,
             "trim_silence": trim_silence,
+            "auto_montage": auto_montage,
+            "music": music,
         },
     )
     await db.commit()

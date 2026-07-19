@@ -572,6 +572,55 @@ class MoviePyComposer:
         logger.info("mix_sfx: %d effect(s) -> %s", len(cues), output_path)
         return output_path
 
+    def mix_music(
+        self, video_path: str, music_path: str, output_path: str, *,
+        gain_db: float = -19.0, target_lufs: float = -14.0,
+    ) -> str:
+        """Lay a background-music bed under a rendered video and master the mix.
+
+        Professional touch, all in one cheap audio-only pass (video stream COPIED):
+        • the music loops to cover the clip and sits low (gain_db under the voice);
+        • **sidechain ducking** dips the music automatically whenever the speaker
+          talks, so the voice is always crystal-clear and the bed swells in the gaps;
+        • a final **loudnorm** masters the whole mix to `target_lufs` (‑14 LUFS = the
+          social-media standard) so the export isn't the quiet ‑17 LUFS of raw phone
+          audio.
+
+        Best-effort: any ffmpeg failure (e.g. the clip has no audio track) keeps the
+        original video, so music can never lose the render.
+        """
+        _bind_ffmpeg()
+        if not music_path or not os.path.exists(music_path):
+            return video_path
+        exe = os.environ.get("FFMPEG_BINARY", "ffmpeg")
+        # `-stream_loop -1` on the music input repeats it to outlast any video length;
+        # `duration=first` then trims the mix back to the video's length.
+        filtergraph = (
+            "[0:a]asplit=2[voc][key];"
+            f"[1:a]volume={gain_db:.1f}dB,afade=t=in:d=1.5[mus];"
+            "[mus][key]sidechaincompress=threshold=0.03:ratio=8:attack=5:release=320[duck];"
+            "[voc][duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mix];"
+            f"[mix]loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11[aout]"
+        )
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
+        cmd = [
+            exe, "-hide_banner", "-y",
+            "-i", os.path.abspath(video_path),
+            "-stream_loop", "-1", "-i", os.path.abspath(music_path),
+            "-filter_complex", filtergraph,
+            "-map", "0:v", "-c:v", "copy",
+            "-map", "[aout]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            "-movflags", "+faststart", os.path.abspath(output_path),
+        ]
+        import subprocess
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            logger.warning("mix_music failed (%s); keeping un-scored video\n%s",
+                           proc.returncode, (proc.stderr or "")[-800:])
+            return video_path
+        logger.info("mix_music: bed mixed + mastered to %.1f LUFS -> %s", target_lufs, output_path)
+        return output_path
+
     def render(
         self,
         audio_path: str,

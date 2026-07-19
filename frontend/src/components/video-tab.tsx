@@ -35,6 +35,11 @@ export function VideoTab({ project }: { project: Project }) {
   const [effects, setEffects] = useState<string[]>([]);
   const [reframe, setReframe] = useState(false);
   const [trimSilence, setTrimSilence] = useState(false);
+  // Auto-Montage = one-click "make it pro like the reference reel": the backend
+  // auto-applies silence-cut + punch-in zoom + bold captions + keyword pops + SFX +
+  // a music bed. `music` is a bed toggle that also works on its own.
+  const [autoMontage, setAutoMontage] = useState(true);
+  const [music, setMusic] = useState(true);
   const [orientation, setOrientation] = useState<"auto" | "none" | "cw" | "ccw" | "180">("auto");
   const [quality, setQuality] = useState<"high" | "fast">("high");
   const [lang, setLang] = useState("ar");
@@ -138,6 +143,9 @@ export function VideoTab({ project }: { project: Project }) {
       form.append("trim_silence", String(trimSilence));
       form.append("orientation", orientation);
       form.append("quality", quality);
+      form.append("auto_montage", String(autoMontage));
+      // The music toggle only surfaces under Auto-Montage, so gate it on that.
+      form.append("music", String(autoMontage && music));
       const created = await api.uploadVideoForCaptions(project.id, form);
       setJob(created);
       poll(created.id);
@@ -382,9 +390,60 @@ export function VideoTab({ project }: { project: Project }) {
                 </p>
               </div>
             )}
+            {/* ── Auto-Montage: the headline one-click "make it pro" option ── */}
+            <div
+              className={cn(
+                "rounded-xl border-2 p-3.5 transition-colors",
+                autoMontage ? "border-accent bg-accent-soft" : "border-border hover:border-fg-faint",
+              )}
+            >
+              <button
+                type="button"
+                onClick={() => setAutoMontage((v) => !v)}
+                className="flex w-full items-start gap-3 text-right"
+              >
+                <span
+                  className={cn(
+                    "mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border",
+                    autoMontage ? "border-accent bg-accent text-white" : "border-fg-faint",
+                  )}
+                >
+                  {autoMontage ? <Check className="h-4 w-4" /> : <Wand2 className="h-4 w-4" />}
+                </span>
+                <span className="space-y-0.5">
+                  <span className="flex items-center gap-1.5 text-sm font-semibold text-fg">
+                    <Wand2 className="h-4 w-4 text-accent" /> مونتاج احترافي أوتوماتيك (Auto-Montage)
+                  </span>
+                  <span className="block text-[11px] leading-relaxed text-fg-muted">
+                    ارفع أي فيديو ويطلع جاهز زي الريلز المحترفة — قص السكتات + زوم على اللحظات المهمة +
+                    كابشن أصفر عريض + كلمات مفتاحية بتطلع بأنميشن + مؤثرات صوتية + موسيقى خلفية. كله لوحده،
+                    من غير أي تعديل يدوي.
+                  </span>
+                </span>
+              </button>
+              {autoMontage && (
+                <button
+                  type="button"
+                  onClick={() => setMusic((v) => !v)}
+                  className="mt-3 flex w-full items-center gap-2.5 rounded-lg border border-border bg-bg/40 p-2.5 text-right"
+                >
+                  <span
+                    className={cn(
+                      "flex h-5 w-5 shrink-0 items-center justify-center rounded border",
+                      music ? "border-accent bg-accent text-white" : "border-fg-faint",
+                    )}
+                  >
+                    {music && <Check className="h-3.5 w-3.5" />}
+                  </span>
+                  <span className="text-[12px] font-medium text-fg">
+                    🎵 موسيقى خلفية هادية (بتنخفض تلقائيًا وقت الكلام)
+                  </span>
+                </button>
+              )}
+            </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label>Caption style</Label>
+                <Label>Caption style{autoMontage ? " (أوتوماتيك)" : ""}</Label>
                 <Select options={CAPTION_STYLES} value={style} onChange={(e) => setStyle(e.target.value)} />
               </div>
               <div className="space-y-1.5">

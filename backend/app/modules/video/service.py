@@ -121,18 +121,31 @@ class VideoService:
             raise BadRequestError("The uploaded file is empty.")
         with open(dest, "wb") as fh:
             fh.write(data)
+        # Auto-Montage = the one-click "make it professional like the reference reel":
+        # it turns on the full editor stack automatically — cut silences, punch-in
+        # zoom, bold yellow captions, big keyword pops, auto SFX and a music bed — so
+        # the user just uploads and gets a finished montage with zero tweaking.
+        auto = bool(opts.get("auto_montage"))
+        effects = [e for e in (opts.get("effects") or []) if e]
+        if auto and "smart" not in effects:
+            effects.append("smart")            # emphasis punch-in zoom
+        style = opts.get("style") or ""
+        if not style or (auto and style == "modern_dark"):
+            style = "bold_yellow" if auto else (style or "modern_dark")
         recipe = {
             "mode": "caption_upload",
             "source_video": dest,
             "language": opts.get("language", "ar"),
-            "effects": [e for e in (opts.get("effects") or []) if e],
+            "auto_montage": auto,
+            "music": bool(opts.get("music", auto)),   # music on by default in auto mode
+            "effects": effects,
             "reframe": bool(opts.get("reframe")),
             "orientation": opts.get("orientation", "auto"),
             "quality": opts.get("quality", "high"),
-            "trim_silence": bool(opts.get("trim_silence")),
+            "trim_silence": bool(opts.get("trim_silence")) or auto,
             "captions": {
                 "enabled": True,
-                "style": opts.get("style", "modern_dark"),
+                "style": style,
                 "words_per_phrase": int(opts.get("words_per_phrase", 3)),
             },
         }
@@ -351,6 +364,103 @@ class VideoService:
             words_data = [{"word": w.word, "start": w.start, "end": w.end} for w in words]
             job.transcript = words_data
             job.voiceover_text = " ".join(w["word"] for w in words_data)
+
+        # 2b) AUTO-MONTAGE — analyse THIS clip and edit it to ITS content (no fixed
+        # template): classify a content profile, place the semantic emoji+SFX cues a
+        # pro editor would (🔥 on "نار", 💰 on "فلوس", …), and size density / caption
+        # style / music mood / CTA to the profile. All deterministic — needs NO API key
+        # — so it works on a fresh machine; an LLM refine step runs only if a key is set.
+        auto_overlay_cues: list = []
+        auto_sfx_cues: list = []
+        if recipe.get("auto_montage") and not edited and words_data:
+            await VideoService._progress(session, job, "Analysing the content", 55)
+            from app.modules.video.planner import plan_montage
+            from app.modules.video import analysis as analysis_lib
+            from app.modules.video import semantics as sem_lib
+            from app.modules.video import textcards
+            from app.modules.video import overlays as ov_lib0
+            from app.modules.video import sfx as sfx_lib0
+            duration = max(float(w["end"]) for w in words_data) + 0.8
+            # emphasis beats (also used by smart-zoom) so whooshes/keywords land on them
+            beats: list = []
+            try:
+                from app.providers.video.reframe import find_emphasis_beats
+                beats = await asyncio.to_thread(find_emphasis_beats, audio_path, duration)
+            except Exception as exc:  # noqa: BLE001 — beats are a bonus, never required
+                logger.info("emphasis-beat detection skipped: %s", exc)
+            # classify the clip → a full parameter set for how to edit it
+            analysis = analysis_lib.classify(words_data, duration, audio_path=audio_path, beats=beats)
+            profile = analysis["profile"]
+            params = analysis["params"]
+            # optional LLM refinement of the profile params (best-effort; no-op w/o key)
+            try:
+                from app.modules.video import director
+                refined = await director.refine_params(words_data, profile, params)
+                if refined:
+                    params = {**params, **refined}
+            except Exception as exc:  # noqa: BLE001
+                logger.info("LLM montage refinement skipped: %s", exc)
+            # semantic word→emoji+sfx cues at the profile's density
+            sem_cues = sem_lib.match_cues(
+                words_data, min_spacing=float(params.get("semantic_min_spacing", 2.2)),
+                max_cues=int(params.get("semantic_max", 8)))
+            await VideoService._progress(session, job, f"Editing ({profile})", 58)
+            plan = plan_montage(words_data, duration, params=params, semantic_cues=sem_cues, beats=beats)
+            # profile drives caption style + effects + music mood
+            eff = list(recipe.get("effects") or [])
+            for e in plan.get("effects", []):
+                if e not in eff:
+                    eff.append(e)
+            cap_now = dict(recipe.get("captions") or {})
+            if params.get("caption_style"):
+                cap_now["style"] = params["caption_style"]
+            recipe = {
+                **recipe, "effects": eff, "captions": cap_now,
+                "music": bool(recipe.get("music", True)) and bool(params.get("music_enabled", True)),
+                "music_mood": params.get("music_mood", "calm"),
+                "music_gain_db": float(params.get("music_gain_db", -22.0)),
+                "montage_profile": profile,
+            }
+            # keyword pops → transparent PNGs sized to a CONSTANT on-screen height
+            kw_dir = os.path.join(settings.storage_dir, "textcards", str(job.id))
+            for k in plan.get("keywords", []):
+                png = textcards.render_keyword(k["text"], kw_dir, palette=k.get("palette", "yellow"))
+                if not png:
+                    continue
+                try:
+                    pw, ph = textcards.measure_frame_width(png)
+                    wfrac = max(0.22, min(0.78, (pw / max(1, ph)) * 0.10 * 1.78))
+                except Exception:  # noqa: BLE001
+                    wfrac = 0.5
+                auto_overlay_cues.append({
+                    "path": png, "start": k["start"], "end": k["end"],
+                    "x": k.get("x", 0.5), "y": k.get("y", 0.30), "width": round(wfrac, 3),
+                    "scale": 1.0, "anim": k.get("anim", "pop"), "opacity": 1.0, "rotate": 0.0,
+                })
+            # semantic emoji stickers → resolve builtin ids to on-disk PNGs
+            ov_lib0.ensure_library()
+            for s in plan.get("stickers", []):
+                sp = ov_lib0.resolve(s.get("file", ""))
+                if sp:
+                    auto_overlay_cues.append({
+                        "path": sp, "start": s["start"], "end": s["end"],
+                        "x": s.get("x", 0.8), "y": s.get("y", 0.4), "width": s.get("width", 0.16),
+                        "scale": s.get("scale", 1.0), "anim": s.get("anim", "pop"),
+                        "opacity": 1.0, "rotate": 0.0,
+                    })
+            # SFX → resolve library ids (pop/whoosh/ding/…) to on-disk paths
+            sfx_lib0.ensure_library()
+            for c in plan.get("sfx", []):
+                p = sfx_lib0.resolve(c.get("file", ""))
+                if p:
+                    auto_sfx_cues.append({"path": p, "start": float(c.get("start", 0.0)),
+                                          "volume": float(c.get("volume", 1.0))})
+            logger.info(
+                "auto-montage[%s]: %d overlay(s) (%d keyword + %d sticker), %d sfx, style=%s music=%s",
+                profile, len(auto_overlay_cues), len(plan.get("keywords", [])),
+                len(plan.get("stickers", [])), len(auto_sfx_cues),
+                cap_now.get("style"), params.get("music_mood"))
+
         await VideoService._progress(session, job, "Adding captions & effects", 60)
 
         # 3) burn captions + effects onto the original video
@@ -386,6 +496,7 @@ class VideoService:
             path = ov_lib.resolve(o.get("file", ""))
             if path:
                 ov_cues.append({**o, "path": path})
+        ov_cues.extend(auto_overlay_cues)  # auto-montage keyword pops (already resolved)
         if ov_cues:
             await VideoService._progress(session, job, "Adding images & stickers", 96)
             over = os.path.join(video_dir, f"captioned_{job.id}_ov.mp4")
@@ -411,11 +522,26 @@ class VideoService:
             if path:
                 cues.append({"path": path, "start": float(c.get("start", 0.0)),
                              "volume": float(c.get("volume", 1.0))})
+        cues.extend(auto_sfx_cues)  # auto-montage whoosh/pop cues (already resolved)
         if cues:
             await VideoService._progress(session, job, "Adding sound effects", 98)
             mixed = os.path.join(video_dir, f"captioned_{job.id}_sfx.mp4")
             await asyncio.to_thread(composer.mix_sfx, out_path, cues, mixed)
             out_path = mixed
+
+        # 5) background-music bed + master to −14 LUFS (auto-montage default / opt-in).
+        # Runs last: it copies the video stream and only rebuilds the audio, ducking
+        # the music under the voice so speech stays crystal-clear.
+        if recipe.get("music"):
+            from app.modules.video import music as music_lib
+            bed = music_lib.bed_for_mood(recipe.get("music_mood"))
+            if bed:
+                mood = recipe.get("music_mood", "calm")
+                await VideoService._progress(session, job, f"Adding music ({mood})", 99)
+                scored = os.path.join(video_dir, f"captioned_{job.id}_music.mp4")
+                out_path = await asyncio.to_thread(
+                    composer.mix_music, out_path, bed, scored,
+                    gain_db=float(recipe.get("music_gain_db", -19.0)))
 
         job.outputs = [{"format": "captioned", "url": _media_url(out_path), "path": out_path}]
         job.status = "completed"

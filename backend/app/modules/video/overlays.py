@@ -29,6 +29,11 @@ _STARTER_LABELS = {
     "like": "لايك 👍", "love": "قلب ❤️", "fire": "نار 🔥", "bell": "جرس 🔔",
     "hundred": "مية مية 💯", "wow": "واو 😮", "party": "احتفال 🎉", "star": "نجمة ⭐",
     "check": "صح ✅", "point": "إشارة 👉", "clap": "تصفيق 👏", "rocket": "صاروخ 🚀",
+    # editor-vocabulary emojis (used by the semantic auto-montage layer)
+    "money": "فلوس 💰", "eyes": "بص 👀", "mindblown": "صدمة 🤯", "warning": "تحذير ⚠️",
+    "idea": "فكرة 💡", "muscle": "قوة 💪", "target": "هدف 🎯", "gift": "هدية 🎁",
+    "laugh": "ضحك 😂", "think": "تفكير 🤔", "ok": "تمام 👌", "clock": "وقت ⏰",
+    "heart_eyes": "إعجاب 😍", "cry": "عياط 😭", "pray": "شكراً 🙏", "sad":"زعل 😞",
     "badge_like": "زر لايك", "badge_share": "زر شير", "badge_follow": "زر متابعة",
     "badge_subscribe": "زر اشتراك", "ar_like": "اعمل لايك", "ar_subscribe": "اشترك",
     "ar_follow": "تابعنا",
@@ -39,6 +44,10 @@ _EMOJI = {
     "like": "👍", "love": "❤️", "fire": "🔥", "bell": "🔔", "hundred": "💯",
     "wow": "😮", "party": "🎉", "star": "⭐", "check": "✅", "point": "👉",
     "clap": "👏", "rocket": "🚀",
+    # richer vocabulary so the semantic montage can match meaning → the right emoji
+    "money": "💰", "eyes": "👀", "mindblown": "🤯", "warning": "⚠️", "idea": "💡",
+    "muscle": "💪", "target": "🎯", "gift": "🎁", "laugh": "😂", "think": "🤔",
+    "ok": "👌", "clock": "⏰", "heart_eyes": "😍", "cry": "😭", "pray": "🙏", "sad": "😞",
 }
 _BADGES_EN = {
     "badge_like": ("LIKE", (239, 68, 68)),
