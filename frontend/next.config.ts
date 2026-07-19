@@ -13,6 +13,13 @@ import type { NextConfig } from "next";
 const BACKEND = process.env.BACKEND_INTERNAL_URL ?? "http://127.0.0.1:8000";
 
 const nextConfig: NextConfig = {
+  // The proxy caps forwarded request bodies at 10MB by default, which kills
+  // video uploads. Raise it so captioning real videos works through the tunnel.
+  // (Note: free Cloudflare quick-tunnels still cap uploads at ~100MB on their
+  // side — bigger videos only work on the local http://localhost:3000.)
+  experimental: {
+    proxyClientMaxBodySize: "1gb",
+  },
   async rewrites() {
     // `beforeFiles` runs the proxy BEFORE Next's own routing. This matters for
     // `/api/*`: Next reserves that prefix for route handlers and would 404 it
