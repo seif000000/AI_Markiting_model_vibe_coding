@@ -42,6 +42,20 @@ class Settings(BaseSettings):
     # ---- CORS ----
     cors_origins: List[str] = Field(default_factory=lambda: ["http://localhost:3000", "*"])
 
+    # ---- Public exposure / abuse protection ----
+    # When the app is shared over a tunnel the real visitor IP arrives in a proxy
+    # header (Cloudflare's cf-connecting-ip / x-forwarded-for). Trust it so the
+    # rate limiter buckets per visitor, not per proxy. Turn OFF only if the app is
+    # reachable directly (no trusted proxy in front) to avoid header spoofing.
+    trust_proxy_headers: bool = True
+    # In-process per-IP rate limiting (no Redis). Fixed 60s windows. Generous on
+    # normal traffic (the UI polls), strict on auth (brute force) and on the
+    # expensive video/SEO jobs (they eat CPU/GPU).
+    rate_limit_enabled: bool = True
+    rate_limit_global_per_min: int = 300
+    rate_limit_auth_per_min: int = 20
+    rate_limit_expensive_per_min: int = 30
+
     # ---- AI Provider Gateway ----
     # Default to NVIDIA NIM (free, powerful open models — Llama 3.3 70B etc.) for
     # the heavy writing/video work, with Gemini as automatic fallback and Ollama

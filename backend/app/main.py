@@ -38,6 +38,12 @@ async def lifespan(app: FastAPI):
         os.makedirs(os.path.join(settings.storage_dir, sub), exist_ok=True)
     # Video Studio (Whisper/MoviePy) needs a bare `ffmpeg` resolvable on PATH.
     ensure_ffmpeg_on_path()
+    # Print what this machine will use (GPU vs CPU) so the operator sees it at a glance.
+    try:
+        from app.core.hardware import log_hardware_summary
+        log_hardware_summary()
+    except Exception:  # noqa: BLE001
+        logger.exception("Hardware detection failed (continuing on safe CPU defaults).")
     if settings.db_auto_create:
         await create_all()
         logger.info("Database tables ensured (db_auto_create=True).")
@@ -54,6 +60,15 @@ async def lifespan(app: FastAPI):
         logger.exception("Could not reset orphaned jobs (continuing).")
     logger.info("Default LLM provider: %s (fallback: %s)",
                 settings.default_llm_provider, settings.llm_fallback_provider)
+
+    # A default/placeholder JWT secret means anyone could forge login tokens — a
+    # full account-takeover risk the moment the app is shared publicly. The
+    # launcher generates a strong one; shout loudly if it somehow wasn't set.
+    if "CHANGE_ME" in settings.secret_key or len(settings.secret_key) < 32:
+        logger.warning(
+            "SECRET_KEY is weak/default! Set a strong SECRET_KEY in backend/.env "
+            "before sharing publicly (the launcher does this automatically)."
+        )
 
     # Continuous SEO/GEO autopilot — an in-process scheduler that runs due cycles.
     scheduler_stop: asyncio.Event = asyncio.Event()
@@ -82,6 +97,11 @@ def create_app() -> FastAPI:
         description="AI Marketing Operating System — modular, agent-driven, provider-pluggable.",
         lifespan=lifespan,
     )
+
+    # Per-IP abuse protection (added BEFORE CORS so CORS stays the outermost
+    # layer and even a 429 carries CORS headers).
+    from app.core.ratelimit import RateLimitMiddleware
+    app.add_middleware(RateLimitMiddleware)
 
     app.add_middleware(
         CORSMiddleware,

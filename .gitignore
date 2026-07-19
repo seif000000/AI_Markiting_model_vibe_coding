@@ -6,6 +6,10 @@
 .env
 .env.*
 !.env.example
+# frontend/.env.production holds NO secrets — only NEXT_PUBLIC_API_URL=/api/v1
+# (a public, build-time value). It's required for the single-origin tunnel build
+# so we ship it (a fresh clone needs it to build correctly).
+!.env.production
 backend/.env
 *.pem
 *.key
@@ -63,6 +67,14 @@ htmlcov/
 
 # ── Logs ───────────────────────────────────────────────────
 *.log
+logs/
+
+# ── Downloaded tools (cloudflared tunnel binary) ───────────
+bin/
+
+# ── Portable bundle build artifacts (huge — never commit) ──
+runtime/
+dist/
 
 # ── Node / Next.js (frontend) ──────────────────────────────
 node_modules/

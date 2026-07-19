@@ -32,6 +32,9 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+# …but DO ship .env.production — it holds NO secrets, only the same-origin API
+# base (NEXT_PUBLIC_API_URL=/api/v1) the tunnel build needs on every machine.
+!.env.production
 
 # vercel
 .vercel

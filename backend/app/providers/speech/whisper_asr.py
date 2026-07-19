@@ -113,10 +113,11 @@ class WhisperTranscriber:
     def __init__(self, model_size: str | None = None):
         # Default to large-v3 — accurate Egyptian/Arabic captions on CPU via int8.
         self.model_size = model_size or os.getenv("WHISPER_MODEL", "large-v3")
-        self.device = os.getenv("WHISPER_DEVICE", "cpu")
-        self.compute_type = os.getenv(
-            "WHISPER_COMPUTE", "float16" if self.device == "cuda" else "int8"
-        )
+        # Auto-pick cuda/float16 on a usable GPU, else cpu/int8 — so a fresh clone
+        # runs fast on this RTX box AND still works on a GPU-less laptop with no
+        # .env edit. WHISPER_DEVICE=cpu|cuda in .env forces one; 'auto' decides.
+        from app.core.hardware import resolve_whisper_device
+        self.device, self.compute_type = resolve_whisper_device()
 
     # ---- backend loaders -------------------------------------------------
     def _load_faster(self, device: str, compute: str):
@@ -127,12 +128,19 @@ class WhisperTranscriber:
             _register_cuda_dll_dirs()
         from faster_whisper import WhisperModel  # lazy
         os.makedirs(_MODELS_ROOT, exist_ok=True)
+        # Prefer a FLAT, symlink-free local model dir (models/whisper/<size>/model.bin)
+        # if present. Portable bundles ship this so we don't depend on the HF cache's
+        # blobs/snapshots symlinks — those don't survive being zipped and copied to
+        # another machine. On a normal dev box this dir is absent, so we fall back to
+        # the model id and HF downloads into download_root as before.
+        flat_dir = os.path.join(_MODELS_ROOT, self.model_size)
+        model_ref = flat_dir if os.path.exists(os.path.join(flat_dir, "model.bin")) else self.model_size
         logger.info(
             "Loading faster-whisper '%s' (device=%s, compute=%s) from %s...",
-            self.model_size, device, compute, _MODELS_ROOT,
+            model_ref, device, compute, _MODELS_ROOT,
         )
         model = WhisperModel(
-            self.model_size, device=device, compute_type=compute,
+            model_ref, device=device, compute_type=compute,
             download_root=_MODELS_ROOT,
         )
         _MODEL_CACHE[key] = model
