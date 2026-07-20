@@ -112,7 +112,12 @@ def plan_montage(
     if not words or duration <= 0:
         return plan
 
-    kw_max = int(p.get("keyword_max", 9)) if max_keywords is None else max_keywords
+    # Density scales with LENGTH: caps tuned for a 15s reel vanish on a 4-min clip
+    # (9 pops over 240s ≈ invisible). Aim ~1 pop / 5s, floored at the profile's base.
+    if max_keywords is not None:
+        kw_max = max_keywords
+    else:
+        kw_max = min(64, max(int(p.get("keyword_max", 9)), round(duration / 5.0)))
     kw_space = float(p.get("keyword_min_spacing", 2.4))
     kw_palette = p.get("keyword_palette", "yellow")
 
@@ -160,7 +165,7 @@ def plan_montage(
 
     # ---- 2) semantic emoji stickers + their matched SFX (the editor's instinct) ----
     if p.get("semantic_enabled", True):
-        sem_max = int(p.get("semantic_max", 8))
+        sem_max = min(40, max(int(p.get("semantic_max", 8)), round(duration / 8.0)))
         sem_space = float(p.get("semantic_min_spacing", 2.2))
         sem_scale = float(p.get("semantic_scale", 1.0))
         last_t = -1e9
@@ -189,13 +194,14 @@ def plan_montage(
     if p.get("sfx_enabled", True) and p.get("whoosh_enabled", True):
         last_whoosh = -10.0
         count = 0
+        whoosh_cap = min(40, max(10, round(duration / 12.0)))
         source = beats if beats else [
             float(b["start"]) for a, b in zip(words, words[1:])
             if float(b["start"]) - float(a["end"]) >= hard_gap
         ]
         for t0 in source:
             t = max(0.0, float(t0) - 0.10)
-            if t - last_whoosh >= 1.4 and count < 10:
+            if t - last_whoosh >= 1.4 and count < whoosh_cap:
                 plan["sfx"].append({"file": "whoosh.wav", "start": round(t, 3),
                                     "volume": round(0.5 * gain, 2)})
                 last_whoosh = t

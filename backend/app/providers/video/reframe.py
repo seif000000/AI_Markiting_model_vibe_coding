@@ -346,17 +346,21 @@ def find_emphasis_beats(audio_path: str, duration: float) -> List[float]:
                 last = i
     # keep the strongest few, back in chronological order
     beats.sort(key=lambda b: b[1], reverse=True)
-    beats = beats[:_MAX_PULSES]
+    # Scale the number of punch-ins with length: a fixed 10 beats over 4 min is one
+    # every 24s (flat). ~1 beat / 9s keeps a long clip dynamic, capped so it never buzzes.
+    cap = min(40, max(_MAX_PULSES, int(round(duration / 9.0))))
+    beats = beats[:cap]
     times = sorted(t for t, _ in beats if 0.2 < t < max(0.3, duration - 0.1))
     logger.info("effects: %d emphasis beat(s)", len(times))
     return times
 
 
-def zoom_expr(beats: List[float], out_fps: float, *, base_ramp: bool = False, duration: float = 0.0) -> Optional[str]:
-    """Build a zoompan `z` expression: 1.0 baseline + a smooth gaussian punch-in at
-    each emphasis beat. `base_ramp` adds the slow full-clip Ken-Burns push on top.
-    Uses `on` (output frame index) → time, so it's self-contained in ffmpeg."""
-    terms = ["1"]
+def zoom_expr(beats: List[float], out_fps: float, *, base_ramp: bool = False, duration: float = 0.0, base_zoom: float = 1.0) -> Optional[str]:
+    """Build a zoompan `z` expression: `base_zoom` baseline (a constant punch-in that
+    fills the frame with the speaker) + a smooth gaussian punch-in at each emphasis
+    beat. `base_ramp` adds the slow full-clip Ken-Burns push on top. Uses `on` (output
+    frame index) → time, so it's self-contained in ffmpeg."""
+    terms = [f"{base_zoom:.3f}"]
     if base_ramp and duration > 0:
         total = max(1, int(round(duration * out_fps)))
         terms.append(f"{_slow_gain(base_ramp)}*min(on/{total},1)")
@@ -364,9 +368,11 @@ def zoom_expr(beats: List[float], out_fps: float, *, base_ramp: bool = False, du
     for t in beats:
         # gaussian pulse centred at beat time t: gain*exp(-((tt-t)^2)/(2w^2))
         terms.append(f"{_PULSE_GAIN:.3f}*exp(-pow(on/{out_fps:.3f}-{t:.3f}\\,2)*{inv2w2:.3f})")
-    if len(terms) == 1:
+    # Nothing to render only when there's no base zoom, no ramp and no beats.
+    if len(terms) == 1 and base_zoom <= 1.0001:
         return None
-    return "min(" + "+".join(terms) + "\\,1.12)"
+    cap = max(1.12, base_zoom + 0.16)
+    return "min(" + "+".join(terms) + f"\\,{cap:.3f})"
 
 
 def _slow_gain(_flag) -> float:

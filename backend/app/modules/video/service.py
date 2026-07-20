@@ -139,6 +139,11 @@ class VideoService:
             "auto_montage": auto,
             "music": bool(opts.get("music", auto)),   # music on by default in auto mode
             "effects": effects,
+            # Auto-montage fills the 9:16 frame with the speaker (base punch-in) — a
+            # zoomed-out talking head with dead space is the #1 "not professional" tell.
+            "punch_in": 1.5 if auto else 1.0,
+            "grade": auto,   # cinematic colour pop (contrast/saturation/vignette) in auto-montage
+            "broll": auto,   # cut relevant stock footage over the speaker (external footage)
             "reframe": bool(opts.get("reframe")),
             "orientation": opts.get("orientation", "auto"),
             "quality": opts.get("quality", "high"),
@@ -267,26 +272,28 @@ class VideoService:
                     await session.commit()
 
     @staticmethod
-    async def _fetch_broll(voiceover_text: str, job_id: str, portrait: bool, on_step=None) -> list:
-        """Ask the LLM for b-roll search terms, then download one Pexels clip each.
+    async def _fetch_broll(voiceover_text: str, job_id: str, portrait: bool, on_step=None, queries=None) -> list:
+        """Download one Pexels clip per search query.
 
-        Bounded on every axis so it can NEVER stall the render (the classic
-        'audio done, video never comes' bug): at most 4 clips, short per-request
-        timeouts, and `on_step(done, total)` fires so the progress bar keeps
-        moving while clips download.
+        Query source, in order: caller-supplied `queries` (the FREE deterministic
+        topic match — keeps b-roll content-matched with no key) → the LLM Director →
+        a generic fallback. Bounded on every axis so it can NEVER stall the render:
+        at most 4 clips, short per-request timeouts, and `on_step(done, total)` fires
+        so the progress bar keeps moving while clips download.
         """
         pexels = PexelsProvider()
         if not pexels.enabled:
             logger.info("Pexels not configured (PEXELS_API_KEY) — using colour background.")
             return []
-        # 1) LLM → English scene queries (cap at 4 for speed)
-        queries: list = []
-        try:
-            res = await get_llm_gateway().prompt(voiceover_text[:1500], system=_BROLL_SYSTEM, temperature=0.4)
-            parsed = extract_json(res.text, default=[])
-            queries = [str(q).strip() for q in parsed if str(q).strip()][:4]
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("b-roll query generation failed: %s", exc)
+        # 1) queries: caller-supplied topic match wins; else LLM; else a generic set.
+        queries = [str(q).strip() for q in (queries or []) if str(q).strip()][:4]
+        if not queries:
+            try:
+                res = await get_llm_gateway().prompt(voiceover_text[:1500], system=_BROLL_SYSTEM, temperature=0.4)
+                parsed = extract_json(res.text, default=[])
+                queries = [str(q).strip() for q in parsed if str(q).strip()][:4]
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("b-roll query generation failed: %s", exc)
         if not queries:
             queries = ["team working office", "happy people technology", "city lifestyle"]
         # 2) download one clip per query (video, photo fallback), bounded timeouts
@@ -310,6 +317,42 @@ class VideoService:
                     paths.append(dest)
         logger.info("b-roll: %d clip(s) from %d query(ies)", len(paths), total)
         return paths
+
+    @staticmethod
+    async def _plan_broll(words: list, duration: float, job_id: str, beats: list) -> list:
+        """Pick a few cutaway windows and fetch topic-relevant Pexels clips for them.
+        Returns [{path, start, end}] (short cutaways), or [] when unavailable — the engine
+        adds b-roll only when it can fetch relevant footage, else the speaker stays full."""
+        if duration < 12:            # too short to cut away without feeling choppy
+            return []
+        text = " ".join(str(w.get("word", "")) for w in (words or [])).strip()
+        if not text:
+            return []
+        from app.modules.video import broll_topics
+        topic_queries = broll_topics.queries_for(words, max_n=3)   # content-matched, no key
+        logger.info("b-roll topic queries: %s", topic_queries or "(none — LLM/generic fallback)")
+        paths = await VideoService._fetch_broll(text, job_id, portrait=True, queries=topic_queries)
+        paths = [p for p in paths if p.lower().endswith((".mp4", ".mov", ".webm"))]  # video only
+        if not paths:
+            return []
+        n = min(len(paths), max(2, int(duration // 20)))    # ~1 cutaway per 20s
+        paths = paths[:n]
+        hold = 1.8
+        lo, hi = duration * 0.12, duration * 0.85
+        cues = []
+        for i, p in enumerate(paths):
+            t = lo + (hi - lo) * ((i + 0.5) / n)
+            if beats:
+                t = min(beats, key=lambda b: abs(b - t))    # snap to an emphasis beat
+            s = max(0.0, min(duration - hold - 0.2, t))
+            cues.append({"path": p, "start": round(s, 2), "end": round(s + hold, 2)})
+        cues.sort(key=lambda c: c["start"])
+        out: list = []
+        for c in cues:                                       # drop any that overlap
+            if out and c["start"] < out[-1]["end"] + 0.5:
+                continue
+            out.append(c)
+        return out
 
     @staticmethod
     async def _execute_caption_upload(session, repo: VideoJobRepository, job: VideoJob) -> None:
@@ -479,12 +522,29 @@ class VideoService:
             reframe=bool(recipe.get("reframe")),
             orientation=recipe.get("orientation", "auto"),
             quality=recipe.get("quality", "high"),
+            punch_in=float(recipe.get("punch_in", 1.0)),
+            grade=bool(recipe.get("grade")),
             on_progress=lambda fr: holder.update(frac=fr),
         ))
         while not render.done():
             await asyncio.sleep(1.5)
             await VideoService._progress(session, job, "Rendering", min(97, 60 + round(37 * holder["frac"])))
         await render  # surface any render exception
+
+        # 3a) b-roll cutaways: relevant stock footage cut OVER the speaker on a few beats —
+        # the "external footage" a pro editor adds. Best-effort; never blocks the render.
+        if recipe.get("broll") and words_data and "duration" in locals():
+            try:
+                broll_cues = await VideoService._plan_broll(
+                    words_data, duration, job.id, locals().get("beats") or [])
+                if broll_cues:
+                    await VideoService._progress(session, job, "Adding b-roll footage", 95)
+                    brolled = os.path.join(video_dir, f"captioned_{job.id}_broll.mp4")
+                    out_path = await asyncio.to_thread(
+                        composer.insert_broll, out_path, broll_cues, brolled,
+                        quality=recipe.get("quality", "high"))
+            except Exception as exc:  # noqa: BLE001 — b-roll is a bonus, never required
+                logger.warning("b-roll step skipped: %s", exc)
 
         # 3b) burn placed image/sticker overlays (timeline) — animated pop/slide/etc.
         # This re-encodes the video (compositing on top of the captions), so it must

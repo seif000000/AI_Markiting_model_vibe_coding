@@ -103,7 +103,7 @@ def build_ass(
     highlight = _HIGHLIGHT.get(style, _HIGHLIGHT["modern_dark"])
 
     base = min(width, height)
-    font_size = max(18, round(base * 0.058))
+    font_size = max(18, round(base * 0.066))       # punchy, readable on a phone
     box_pad = max(2, round(font_size * 0.30))       # opaque-box padding around text
     margin_v = max(20, round(height * 0.10))         # lift off the very bottom edge
     margin_h = max(20, round(width * 0.06))

@@ -201,6 +201,8 @@ class MoviePyComposer:
         reframe_size: Optional[Tuple[int, int]] = None,
         orientation: str = "auto",
         quality: str = "high",
+        punch_in: float = 1.0,
+        grade: bool = False,
     ) -> str:
         """Burn animated captions (+ optional effects) onto an EXISTING video,
         keeping its own audio. Powers the 'upload a teacher's clip' flow.
@@ -229,7 +231,7 @@ class MoviePyComposer:
                     caption_style=caption_style, words_per_phrase=words_per_phrase,
                     effects=effects, fps=fps, max_width=max_width, on_progress=on_progress,
                     reframe=reframe, reframe_size=reframe_size, orientation=orientation,
-                    quality=quality,
+                    quality=quality, punch_in=punch_in, grade=grade,
                 )
             except Exception as exc:  # noqa: BLE001 — fall back to the proven path
                 logger.warning("ffmpeg caption path failed (%s); using MoviePy fallback", exc)
@@ -362,7 +364,8 @@ class MoviePyComposer:
         max_width: int, on_progress: Optional[Callable[[float], None]],
         effects: Optional[List[str]] = None, phrases: Optional[List[dict]] = None,
         reframe: bool = False, reframe_size: Optional[Tuple[int, int]] = None,
-        orientation: str = "auto", quality: str = "high",
+        orientation: str = "auto", quality: str = "high", punch_in: float = 1.0,
+        grade: bool = False,
     ) -> str:
         """Burn captions by handing an ASS file to ffmpeg's subtitles filter. Runs the
         whole render in ffmpeg (C + GPU encode) instead of MoviePy's Python frame loop.
@@ -438,6 +441,16 @@ class MoviePyComposer:
                 scale = max_width / width
                 width, height = round(width * scale), round(height * scale)
             width, height = (width // 2) * 2, (height // 2) * 2
+            # Base punch-in: crop into the speaker so they FILL the 9:16 frame (a
+            # zoomed-out talking head with dead space is the #1 "not professional" tell),
+            # biased so the face lands in the upper third. Done as crop+scale — exact and
+            # predictable (zoompan's z under-zooms) — with emphasis pulses riding on top.
+            bz = float(punch_in) if punch_in and punch_in > 1.0 else 1.0
+            if bz > 1.0:
+                pre_chain.append(
+                    f"crop=w=trunc(iw/{bz:.4f}/2)*2:h=trunc(ih/{bz:.4f}/2)*2"
+                    f":x=(iw-iw/{bz:.4f})/2:y=ih*0.52-ih/{bz:.4f}/2"
+                )
             # out_range=tv forces standard limited-range output; phone footage is often
             # full-range (yuvj420p) which some browsers refuse to play frames for.
             pre_chain.append(f"scale={width}:{height}:out_range=tv")
@@ -479,8 +492,8 @@ class MoviePyComposer:
                     beats = rf.find_emphasis_beats(source_path, duration)
                 except Exception as exc:  # noqa: BLE001 — effects are best-effort
                     logger.warning("emphasis analysis failed (%s); skipping smart zoom", exc)
-            # Slow full-clip push-in ("zoom") + a punch-in on each emphasis beat
-            # ("smart"). zoompan re-samples centred → a clean cinematic pulse.
+            # Slow full-clip push-in ("zoom") + a punch-in on each emphasis beat ("smart"),
+            # riding on top of the base punch-in framing. zoompan → a clean cinematic pulse.
             zexpr = rf.zoom_expr(beats, float(out_fps), base_ramp=want_zoom, duration=duration)
             if zexpr:
                 chain.append(
@@ -488,6 +501,10 @@ class MoviePyComposer:
                     f":x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
                     f":d=1:s={width}x{height}:fps={out_fps}"
                 )
+        if grade:
+            # Cinematic pop: lift contrast + saturation and add a gentle vignette so the
+            # footage reads as "graded", not raw phone video. Before captions → text stays clean.
+            chain.append("eq=contrast=1.08:saturation=1.17:brightness=0.02,vignette=PI/5")
         # HQ: a light luma-only unsharp restores the crispness lost to scaling/rescaling
         # (reframe upscales the crop; zoompan resamples). Kept mild so it never rings.
         if hq:
@@ -528,6 +545,54 @@ class MoviePyComposer:
         if on_progress:
             on_progress(1.0)
         logger.info("caption_video: ffmpeg fast path (%s) -> %s", codec, output_path)
+        return output_path
+
+    def insert_broll(self, video_path: str, cues: List[dict], output_path: str, *, quality: str = "high") -> str:
+        """Cut relevant stock footage OVER the speaker for short windows (b-roll cutaways),
+        keeping the speaker's audio underneath — the "external footage" a real editor adds.
+
+        cues: [{path, start (s), end (s)}]. Each clip is cover-scaled to the 9:16 frame and
+        shown only during [start, end] via overlay's `enable`. Best-effort — on any ffmpeg
+        failure (or no cues) the original video is returned, so b-roll can never break a render."""
+        _bind_ffmpeg()
+        dur, w, h, fps = self._probe_video(video_path)
+        cues = [c for c in (cues or [])
+                if c.get("path") and os.path.exists(c["path"])
+                and float(c.get("end", 0)) - float(c.get("start", 0)) >= 0.4][:4]
+        if not cues or not (w and h):
+            return video_path
+        exe = os.environ.get("FFMPEG_BINARY", "ffmpeg")
+        ofps = int(round(fps or 24)) or 24
+        inputs = ["-i", os.path.abspath(video_path)]
+        parts: List[str] = []
+        last = "[0:v]"
+        for i, c in enumerate(cues, start=1):
+            inputs += ["-i", os.path.abspath(c["path"])]
+            s = max(0.0, float(c["start"]))
+            e = min(float(dur or c["end"]), float(c["end"]))
+            # cover-scale the clip to the frame and restart its clock at the window start,
+            # so during [s,e] it plays from its own beginning; overlay `enable` gates it.
+            parts.append(
+                f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
+                f"fps={ofps},setpts=PTS-STARTPTS+{s:.3f}/TB[b{i}]")
+            out = f"[v{i}]"
+            parts.append(f"{last}[b{i}]overlay=enable='between(t,{s:.3f},{e:.3f})':eof_action=pass{out}")
+            last = out
+        filtergraph = ";".join(parts)
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
+        codec, enc = _pick_encoder(quality)
+        cmd = [exe, "-hide_banner", "-y", *inputs,
+               "-filter_complex", filtergraph,
+               "-map", last, "-map", "0:a?", "-c:a", "copy",
+               "-c:v", codec, *enc, "-pix_fmt", "yuv420p",
+               "-movflags", "+faststart", os.path.abspath(output_path)]
+        import subprocess
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            logger.warning("insert_broll failed (%s); keeping video without b-roll\n%s",
+                           proc.returncode, (proc.stderr or "")[-900:])
+            return video_path
+        logger.info("insert_broll: %d cutaway(s) -> %s", len(cues), output_path)
         return output_path
 
     def mix_sfx(self, video_path: str, cues: List[dict], output_path: str) -> str:
