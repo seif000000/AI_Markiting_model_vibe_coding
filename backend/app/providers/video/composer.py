@@ -203,6 +203,7 @@ class MoviePyComposer:
         quality: str = "high",
         punch_in: float = 1.0,
         grade: bool = False,
+        fx: Optional[dict] = None,
     ) -> str:
         """Burn animated captions (+ optional effects) onto an EXISTING video,
         keeping its own audio. Powers the 'upload a teacher's clip' flow.
@@ -231,7 +232,7 @@ class MoviePyComposer:
                     caption_style=caption_style, words_per_phrase=words_per_phrase,
                     effects=effects, fps=fps, max_width=max_width, on_progress=on_progress,
                     reframe=reframe, reframe_size=reframe_size, orientation=orientation,
-                    quality=quality, punch_in=punch_in, grade=grade,
+                    quality=quality, punch_in=punch_in, grade=grade, fx=fx,
                 )
             except Exception as exc:  # noqa: BLE001 — fall back to the proven path
                 logger.warning("ffmpeg caption path failed (%s); using MoviePy fallback", exc)
@@ -365,7 +366,7 @@ class MoviePyComposer:
         effects: Optional[List[str]] = None, phrases: Optional[List[dict]] = None,
         reframe: bool = False, reframe_size: Optional[Tuple[int, int]] = None,
         orientation: str = "auto", quality: str = "high", punch_in: float = 1.0,
-        grade: bool = False,
+        grade: bool = False, fx: Optional[dict] = None,
     ) -> str:
         """Burn captions by handing an ASS file to ffmpeg's subtitles filter. Runs the
         whole render in ffmpeg (C + GPU encode) instead of MoviePy's Python frame loop.
@@ -505,10 +506,45 @@ class MoviePyComposer:
             # Cinematic pop: lift contrast + saturation and add a gentle vignette so the
             # footage reads as "graded", not raw phone video. Before captions → text stays clean.
             chain.append("eq=contrast=1.08:saturation=1.17:brightness=0.02,vignette=PI/5")
+        # --- Motion FX (all folded into this single pass — no extra encode): beat-timed
+        # camera shake + glitch, and scene-cut blur transitions. Deliberately SPARSE: a
+        # 20-yr editor uses these as rare accents on the biggest moments, not every beat.
+        # Applied BEFORE subtitles so the captions never shake/blur with the footage.
+        fxd = fx or {}
+        shake_beats = [float(t) for t in (fxd.get("shake_beats") or [])]
+        if shake_beats:
+            # sum of narrow gaussians → amplitude is ~0 except right on a beat; a padded
+            # crop then jitters by that amplitude so no black edge is ever revealed.
+            amp = "+".join(
+                f"{float(fxd.get('shake_px', 9)):.1f}*exp(-pow((t-{t:.3f})/0.12,2))"
+                for t in shake_beats)
+            m = 24
+            chain.append(f"pad=iw+{2 * m}:ih+{2 * m}:{m}:{m}")
+            chain.append(
+                f"crop={width}:{height}:x='{m}+({amp})*sin(78*t)':y='{m}+({amp})*cos(71*t)'")
+        glitch_beats = [float(t) for t in (fxd.get("glitch_beats") or [])]
+        if glitch_beats:
+            en = "+".join(f"between(t,{max(0.0, t - 0.08):.3f},{t + 0.08:.3f})" for t in glitch_beats)
+            sh = int(fxd.get("glitch_px", 11))
+            chain.append(f"rgbashift=rh={sh}:bh=-{sh}:enable='{en}'")
+        blur_cuts = [float(t) for t in (fxd.get("blur_cuts") or [])]
+        if blur_cuts:
+            en = "+".join(f"between(t,{max(0.0, t - 0.10):.3f},{t + 0.10:.3f})" for t in blur_cuts)
+            chain.append(f"gblur=sigma={float(fxd.get('blur_sigma', 16)):.1f}:enable='{en}'")
         # HQ: a light luma-only unsharp restores the crispness lost to scaling/rescaling
         # (reframe upscales the crop; zoompan resamples). Kept mild so it never rings.
         if hq:
             chain.append(os.getenv("CAPTION_HQ_SHARPEN", "unsharp=5:5:0.5:5:5:0.0"))
+        # Progress bar — a thin fill along the bottom edge that tracks playback. Subtle,
+        # always-on polish (reels/Shorts convention). Drawn last so it sits above the grade
+        # but below the caption box (which lives ~10% up), so they never collide.
+        if fxd.get("progress_bar"):
+            pbh = max(6, round(height * 0.010))
+            col = str(fxd.get("progress_color", "0xFACC15"))
+            d0 = max(0.1, duration)
+            chain.append(f"drawbox=x=0:y=ih-{pbh}:w=iw:h={pbh}:color=black@0.28:t=fill")
+            chain.append(
+                f"drawbox=x=0:y=ih-{pbh}:w='iw*min(t/{d0:.3f},1)':h={pbh}:color={col}@0.95:t=fill")
         chain.append(f"subtitles={sub_opt}")
         vf = ",".join(chain)
         exe = os.environ.get("FFMPEG_BINARY", "ffmpeg")

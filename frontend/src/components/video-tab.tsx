@@ -4,11 +4,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Clapperboard, Sparkles, Upload, Wand2 } from "lucide-react";
 import {
   api, ApiError, CAPTION_STYLES, VIDEO_EFFECTS, VIDEO_FORMATS, VOICES, mediaUrl,
-  type CaptionLine, type Project, type VideoJob,
+  type CaptionLine, type Project, type VideoJob, type Timeline,
 } from "@/lib/api";
 import { SfxTimeline, type SfxPlaced } from "@/components/sfx-timeline";
 import { OverlayEditor, type OverlayPlaced } from "@/components/overlay-editor";
 import { TimelineLayers } from "@/components/timeline-layers";
+import { TimelineEditor } from "@/components/timeline-editor";
 
 const EMOJIS = ["🔥", "😂", "💡", "✅", "👏", "❤️", "🎯", "⚡", "🙌", "😮", "💪", "👀"];
 import { Button } from "@/components/ui/button";
@@ -239,7 +240,27 @@ export function VideoTab({ project }: { project: Project }) {
     }
   }
 
+  // Export the human editor's EDITED timeline (the single source of truth) → a new
+  // lossless render (framing/grade/music/b-roll/FX all preserved).
+  async function renderTimeline(tl: Timeline) {
+    if (!job) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const created = await api.renderTimeline(project.id, job.id, tl);
+      setJob(created);
+      setEditCaps(null);
+      poll(created.id);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Export failed");
+      setBusy(false);
+    }
+  }
+
   const rendering = job?.status === "pending" || job?.status === "running" || busy;
+  // The persisted editable montage timeline (present on auto-montage + timeline-render
+  // jobs). When set, we show the full NLE instead of the basic caption editor.
+  const timeline = (job?.recipe as { timeline?: Timeline })?.timeline;
 
   return (
     <div className="grid gap-5 lg:grid-cols-[380px_1fr]">
@@ -599,6 +620,30 @@ export function VideoTab({ project }: { project: Project }) {
                 <p className="text-sm text-fg">{job.voiceover_text}</p>
               </Card>
             )}
+
+            {/* ── Full timeline NLE: the human editor tweaks every element the engine
+                placed, previews live, and exports a lossless re-render. ── */}
+            {timeline && job.outputs[0] && (
+              <Card className="p-4">
+                <div className="mb-3 flex items-center justify-between">
+                  <p className="text-sm font-semibold text-fg">🎬 محرر المونتاج — عدّل أي حاجة بإيدك</p>
+                  <a href={mediaUrl(job.outputs[0].url)} download className="text-xs text-fg-muted hover:text-accent">
+                    تحميل النسخة الحالية
+                  </a>
+                </div>
+                <TimelineEditor
+                  key={job.id}
+                  projectId={project.id}
+                  videoUrl={`${mediaUrl(job.outputs[0].url)}?cb=${cacheBust}`}
+                  timeline={timeline}
+                  onRender={renderTimeline}
+                  rendering={rendering}
+                />
+              </Card>
+            )}
+
+            {!timeline && (
+            <>
             <div className="grid gap-4 sm:grid-cols-2">
               {job.outputs.map((o) => (
                 <Card key={o.format} className="overflow-hidden">
@@ -708,6 +753,8 @@ export function VideoTab({ project }: { project: Project }) {
                   />
                 )}
               </Card>
+            )}
+            </>
             )}
           </div>
         ) : (

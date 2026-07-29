@@ -266,6 +266,52 @@ export const OVERLAY_ANIMATIONS = [
   { value: "none", label: "بدون حركة" },
 ] as const;
 
+// ── Editable montage TIMELINE — the single source of truth the engine fills and the
+//    human editor tweaks. POST render-timeline renders it losslessly. ──
+export type TrackKind = "caption" | "graphic" | "sfx" | "music" | "broll";
+export type GraphicType =
+  | "keyword" | "sticker" | "lower_third" | "callout" | "arrow" | "circle" | "chip";
+
+export interface TimelineFx {
+  progress_bar?: boolean;
+  progress_color?: string;
+  glitch_beats?: number[];
+  shake_beats?: number[];
+  blur_cuts?: number[];
+}
+export interface TimelineBase {
+  source_video?: string;
+  duration?: number;
+  punch_in?: number;
+  grade?: boolean;
+  effects?: string[];
+  reframe?: boolean;
+  orientation?: string;
+  quality?: string;
+  caption_style?: string;
+  fx?: TimelineFx;
+}
+export interface CaptionClip { start: number; end: number; text: string }
+export interface GraphicClip {
+  gtype: GraphicType;
+  start: number; end: number;
+  x: number; y: number; width: number; scale: number;
+  anim: string; opacity: number; rotate: number;
+  text?: string; palette?: string; accent?: string; subtitle?: string;
+  tail?: string; direction?: string; file?: string; path?: string;
+}
+export interface SfxClip { start: number; volume: number; file?: string; path?: string }
+export interface MusicClip { mood: string; gain_db: number; enabled: boolean; path?: string }
+export interface BrollClip { start: number; end: number; path: string }
+export type TimelineClip = CaptionClip | GraphicClip | SfxClip | MusicClip | BrollClip;
+export interface TimelineTrack { kind: TrackKind; clips: TimelineClip[] }
+export interface Timeline {
+  version: number;
+  duration: number;
+  base: TimelineBase;
+  tracks: TimelineTrack[];
+}
+
 export interface VideoRecipe {
   script: string;
   clean_script: boolean;
@@ -485,6 +531,13 @@ export const api = {
       `/projects/${projectId}/video/jobs/${jobId}/autodirect`,
       { method: "POST" },
     ),
+  // Render the human editor's EDITED timeline (single source of truth) into the final
+  // video — keeps framing/grade/music/b-roll/FX, only the user's changes differ.
+  renderTimeline: (projectId: string, jobId: string, timeline: Timeline) =>
+    request<VideoJob>(`/projects/${projectId}/video/jobs/${jobId}/render-timeline`, {
+      method: "POST",
+      body: JSON.stringify({ timeline }),
+    }),
 
   // continuous SEO/GEO engine (autopilot)
   getSeoEngineConfig: (projectId: string) =>

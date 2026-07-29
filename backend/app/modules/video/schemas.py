@@ -65,6 +65,13 @@ class RecaptionRequest(BaseModel):
     effects: Optional[List[str]] = Field(default=None, max_length=10)
 
 
+class TimelineRenderRequest(BaseModel):
+    """The full edited montage timeline (base + tracks + clips) to render into the final
+    video. Loosely typed on purpose — the server's timeline.normalize() clamps/validates
+    every field, so the browser editor can send the whole project structure as-is."""
+    timeline: dict = Field(description="The edited timeline: {version, duration, base, tracks[]}")
+
+
 class VideoJobOut(BaseModel):
     id: str
     project_id: str

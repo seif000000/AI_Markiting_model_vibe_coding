@@ -234,6 +234,34 @@ class VideoService:
             VideoJob(workspace_id=workspace_id, project_id=project_id, status="pending", recipe=recipe)
         )
 
+    async def submit_timeline_render(
+        self, workspace_id: str, project_id: str, source_job_id: str, timeline: dict,
+    ) -> VideoJob:
+        """Render the final video from an EDITED timeline (the human editor's version).
+        The timeline is the single source of truth: every element the engine placed is in
+        it, so re-rendering applies the user's changes WITHOUT losing anything (framing,
+        grade, music, b-roll, FX all survive — unlike the caption-only re-render path)."""
+        from app.modules.video import timeline as tl_lib
+
+        src = await self.get_scoped(workspace_id, source_job_id)  # tenant check
+        rec = src.recipe or {}
+        norm = tl_lib.normalize(timeline or {})
+        base = norm.get("base") or {}
+        # backfill the source clip from the original job if the client omitted it
+        if not base.get("source_video"):
+            base["source_video"] = (
+                ((rec.get("timeline") or {}).get("base") or {}).get("source_video")
+                or rec.get("trimmed_source") or rec.get("source_video"))
+            norm["base"] = base
+        sv = base.get("source_video")
+        if not sv or not os.path.exists(sv):
+            raise BadRequestError("The source video for this timeline is no longer available.")
+        recipe = {"mode": "timeline_render", "timeline": norm,
+                  "language": rec.get("language", "ar")}
+        return await self.jobs.add(
+            VideoJob(workspace_id=workspace_id, project_id=project_id, status="pending", recipe=recipe)
+        )
+
     async def autodirect(self, workspace_id: str, job_id: str) -> dict:
         """Ask the AI Director (LLM) to auto-plan sticker overlays + effects for a
         captioned job, returning suggestions for the user to tweak on the timeline.
@@ -257,8 +285,11 @@ class VideoService:
             job.progress = 3
             await session.commit()
             try:
-                if (job.recipe or {}).get("mode") == "caption_upload":
+                mode = (job.recipe or {}).get("mode")
+                if mode == "caption_upload":
                     await VideoService._execute_caption_upload(session, repo, job)
+                elif mode == "timeline_render":
+                    await VideoService._execute_timeline_render(session, repo, job)
                 else:
                     await VideoService._execute(session, repo, job)
             except Exception as exc:  # noqa: BLE001
@@ -415,6 +446,8 @@ class VideoService:
         # — so it works on a fresh machine; an LLM refine step runs only if a key is set.
         auto_overlay_cues: list = []
         auto_sfx_cues: list = []
+        auto_fx: dict = {}  # motion FX (progress bar / glitch / shake / blur) for the caption pass
+        timeline_broll: list = []  # b-roll cutaways captured for the persisted editable timeline
         if recipe.get("auto_montage") and not edited and words_data:
             await VideoService._progress(session, job, "Analysing the content", 55)
             from app.modules.video.planner import plan_montage
@@ -464,6 +497,55 @@ class VideoService:
                 "music_gain_db": float(params.get("music_gain_db", -22.0)),
                 "montage_profile": profile,
             }
+            # ── AI VISION ANALYSIS — SEE the clip like an editor (free, offline) ──
+            # Scenes (cut points), person presence, ranked highlight moments and the
+            # speaker's on-screen EMOTION. Drives sparse, content-matched motion FX +
+            # the right reaction emoji at the right time. All best-effort — never blocks.
+            try:
+                from app.modules.video import vision as vision_lib
+                from app.modules.video import emotion as emotion_lib
+                await VideoService._progress(session, job, "Watching the video (AI vision)", 56)
+                scenes = await asyncio.to_thread(vision_lib.detect_scenes, source)
+                persons = await asyncio.to_thread(vision_lib.detect_persons, source)
+                highlights = vision_lib.detect_highlights(
+                    words_data, duration, emphasis_beats=beats, scenes=scenes)
+                # read the speaker's expression AT the strongest moments → react to it
+                probe_times = [h["t"] for h in highlights] or None
+                emos = await asyncio.to_thread(emotion_lib.detect_emotions, source, probe_times)
+                # ---- motion FX plan (SPARSE — a pro uses these as rare accents) ----
+                auto_fx["progress_bar"] = True
+                auto_fx["progress_color"] = "0xFACC15"
+                if scenes:                       # real shot changes → a quick blur whip on each cut
+                    auto_fx["blur_cuts"] = scenes[:12]
+                if profile in ("hype", "promo") and highlights:
+                    tops = [h["t"] for h in sorted(highlights, key=lambda d: -d["score"])[:2]]
+                    auto_fx["glitch_beats"] = tops[:1]   # ONE glitch on the single biggest beat
+                    auto_fx["shake_beats"] = tops[:2]    # a light impact shake on the top two
+                # ---- emotion-matched emoji stickers (content-aware reactions) ----
+                emo_added = 0
+                for e in emos:
+                    sp = ov_lib0.resolve(e.get("emoji", "")) if e.get("emoji") else None
+                    if sp:
+                        auto_overlay_cues.append({
+                            "gtype": "sticker", "file": e.get("emoji", ""),
+                            "path": sp, "start": max(0.0, float(e["t"]) - 0.1),
+                            "end": float(e["t"]) + 1.4, "x": 0.80, "y": 0.22,
+                            "width": 0.15, "scale": 1.0, "anim": "pop",
+                            "opacity": 1.0, "rotate": 0.0})
+                        emo_added += 1
+                # compact summary persisted ON THE JOB (transparency / debugging) —
+                # written to job.recipe (the DB column) so the UI/poll can read it back.
+                job.recipe = {**(job.recipe or {}), "montage_analysis": {
+                    "scenes": len(scenes), "person": bool(persons.get("present")),
+                    "highlights": len(highlights),
+                    "emotions": [f"{o['emotion']}@{o['t']}s" for o in emos][:6]}}
+                logger.info(
+                    "vision[%s]: %d scene(s), person=%s, %d highlight(s), %d emotion→emoji; fx=%s",
+                    profile, len(scenes), persons.get("present"), len(highlights), emo_added,
+                    {k: v for k, v in auto_fx.items() if k != "progress_color"})
+            except Exception as exc:  # noqa: BLE001 — vision analysis is a bonus, never required
+                logger.warning("AI vision analysis skipped: %s", exc)
+                auto_fx = {"progress_bar": True}
             # keyword pops → transparent PNGs sized to a CONSTANT on-screen height
             kw_dir = os.path.join(settings.storage_dir, "textcards", str(job.id))
             for k in plan.get("keywords", []):
@@ -476,6 +558,7 @@ class VideoService:
                 except Exception:  # noqa: BLE001
                     wfrac = 0.5
                 auto_overlay_cues.append({
+                    "gtype": "keyword", "text": k["text"], "palette": k.get("palette", "yellow"),
                     "path": png, "start": k["start"], "end": k["end"],
                     "x": k.get("x", 0.5), "y": k.get("y", 0.30), "width": round(wfrac, 3),
                     "scale": 1.0, "anim": k.get("anim", "pop"), "opacity": 1.0, "rotate": 0.0,
@@ -486,6 +569,7 @@ class VideoService:
                 sp = ov_lib0.resolve(s.get("file", ""))
                 if sp:
                     auto_overlay_cues.append({
+                        "gtype": "sticker", "file": s.get("file", ""),
                         "path": sp, "start": s["start"], "end": s["end"],
                         "x": s.get("x", 0.8), "y": s.get("y", 0.4), "width": s.get("width", 0.16),
                         "scale": s.get("scale", 1.0), "anim": s.get("anim", "pop"),
@@ -524,6 +608,7 @@ class VideoService:
             quality=recipe.get("quality", "high"),
             punch_in=float(recipe.get("punch_in", 1.0)),
             grade=bool(recipe.get("grade")),
+            fx=auto_fx,
             on_progress=lambda fr: holder.update(frac=fr),
         ))
         while not render.done():
@@ -537,6 +622,7 @@ class VideoService:
             try:
                 broll_cues = await VideoService._plan_broll(
                     words_data, duration, job.id, locals().get("beats") or [])
+                timeline_broll = broll_cues or []
                 if broll_cues:
                     await VideoService._progress(session, job, "Adding b-roll footage", 95)
                     brolled = os.path.join(video_dir, f"captioned_{job.id}_broll.mp4")
@@ -603,12 +689,187 @@ class VideoService:
                     composer.mix_music, out_path, bed, scored,
                     gain_db=float(recipe.get("music_gain_db", -19.0)))
 
+        # ── Persist the EDITABLE TIMELINE (single source of truth) for auto-montage
+        # jobs: every element the engine placed — base framing/grade/FX, captions,
+        # keyword pops, stickers, SFX, music, b-roll — recorded as tracks+clips so the
+        # human editor can load it, tweak ANY element, and re-render losslessly. The
+        # transient render above is just the first preview of this timeline.
+        if recipe.get("auto_montage") and words_data and "duration" in locals():
+            try:
+                from app.modules.video import timeline as tl_lib
+                from app.modules.video.captioning import group_into_phrases
+                from app.domain.ports.media import WordTiming
+                wt = [WordTiming(w["word"], w["start"], w["end"]) for w in words_data]
+                cap_phrases = group_into_phrases(
+                    wt, int((recipe.get("captions") or {}).get("words_per_phrase", 3)))
+                tl = tl_lib.build_timeline(
+                    source_video=source, duration=duration,
+                    base={
+                        "source_video": source, "duration": duration,
+                        "punch_in": float(recipe.get("punch_in", 1.0)),
+                        "grade": bool(recipe.get("grade")),
+                        "effects": list(recipe.get("effects") or []),
+                        "reframe": bool(recipe.get("reframe")),
+                        "orientation": recipe.get("orientation", "auto"),
+                        "quality": recipe.get("quality", "high"),
+                        "caption_style": (recipe.get("captions") or {}).get("style", "bold_yellow"),
+                        "fx": auto_fx,
+                    },
+                    captions=[{"start": p["start"], "end": p["end"], "text": p["text"]}
+                              for p in cap_phrases],
+                    graphics=auto_overlay_cues, sfx=auto_sfx_cues,
+                    music=({"mood": recipe.get("music_mood", "calm"),
+                            "gain_db": float(recipe.get("music_gain_db", -19.0)),
+                            "enabled": True} if recipe.get("music") else None),
+                    broll=timeline_broll,
+                )
+                job.recipe = {**(job.recipe or {}), "timeline": tl}
+                logger.info("timeline persisted: %d caption / %d graphic / %d sfx / %d broll",
+                            len(cap_phrases), len(auto_overlay_cues), len(auto_sfx_cues),
+                            len(timeline_broll))
+            except Exception as exc:  # noqa: BLE001 — timeline is a bonus, never blocks
+                logger.warning("timeline build skipped: %s", exc)
+
         job.outputs = [{"format": "captioned", "url": _media_url(out_path), "path": out_path}]
         job.status = "completed"
         job.stage = "Done"
         job.progress = 100
         await session.commit()
         logger.info("Caption-upload job %s completed", job.id)
+
+    @staticmethod
+    def _resolve_graphic(g: dict, gfx_dir: str, ov_lib) -> Optional[str]:
+        """Turn a timeline graphic clip into an on-disk PNG path, REBUILDING it when the
+        user edited its text/params (keyword pops + motion GFX), else using its file/path."""
+        gtype = g.get("gtype", "sticker")
+        try:
+            if gtype == "keyword" and g.get("text"):
+                from app.modules.video import textcards
+                return textcards.render_keyword(g["text"], gfx_dir, palette=g.get("palette", "yellow"))
+            if gtype in ("lower_third", "callout", "arrow", "circle", "chip"):
+                from app.modules.video import motion
+                acc = g.get("accent", "yellow")
+                if gtype == "lower_third":
+                    return motion.lower_third(g.get("text", ""), gfx_dir, subtitle=g.get("subtitle", ""), accent=acc)
+                if gtype == "callout":
+                    return motion.callout(g.get("text", ""), gfx_dir, accent=acc, tail=g.get("tail", "down"))
+                if gtype == "arrow":
+                    return motion.arrow(gfx_dir, direction=g.get("direction", "right"), accent=acc)
+                if gtype == "circle":
+                    return motion.circle_highlight(gfx_dir, accent=g.get("accent", "red"))
+                if gtype == "chip":
+                    return motion.chip(g.get("text", ""), gfx_dir, accent=acc)
+        except Exception as exc:  # noqa: BLE001 — a bad graphic can't lose the render
+            logger.warning("graphic rebuild failed (%s): %s", gtype, exc)
+        # Sticker/other: prefer resolving the library `file` id (so changing the emoji
+        # takes effect even though a stale `path` is still attached), else the path.
+        if g.get("file"):
+            resolved = ov_lib.resolve(g["file"])
+            if resolved:
+                return resolved
+        p = g.get("path")
+        if p and os.path.exists(p):
+            return p
+        return None
+
+    @staticmethod
+    async def _execute_timeline_render(session, repo: VideoJobRepository, job: VideoJob) -> None:
+        """Render the final video FROM an edited timeline. Drives the same composer passes
+        as the auto-montage — captions+framing+FX → b-roll → graphics → SFX → music — but
+        every parameter comes from the timeline the human edited, so nothing is ever lost."""
+        from app.modules.video import timeline as tl_lib
+        from app.modules.video import overlays as ov_lib
+        from app.modules.video import sfx as sfx_lib
+        from app.modules.video import music as music_lib
+        from app.providers.video.overlays import render_overlays
+
+        recipe = job.recipe or {}
+        tl = tl_lib.normalize(recipe.get("timeline") or {})
+        base = tl.get("base") or {}
+        source = base.get("source_video")
+        if not source or not os.path.exists(source):
+            raise BadRequestError("The source video for this timeline is no longer available.")
+        video_dir = os.path.join(settings.storage_dir, "videos")
+        os.makedirs(video_dir, exist_ok=True)
+        composer = MoviePyComposer()
+        quality = base.get("quality", "high")
+
+        caps = tl_lib.track(tl, "caption")
+        phrases = [{"text": c["text"], "start": c["start"], "end": c["end"]} for c in caps]
+        job.transcript = None
+        job.voiceover_text = " ".join(c["text"] for c in caps)
+
+        # 1) captions + base framing / grade / motion-FX (single pass)
+        await VideoService._progress(session, job, "Rendering timeline", 15)
+        out_path = os.path.join(video_dir, f"captioned_{job.id}.mp4")
+        holder = {"frac": 0.0}
+        render = asyncio.create_task(asyncio.to_thread(
+            composer.caption_video,
+            source_path=source, words=[], output_path=out_path,
+            caption_style=base.get("caption_style", "bold_yellow"),
+            phrases=phrases or None, effects=list(base.get("effects") or []),
+            reframe=bool(base.get("reframe")), orientation=base.get("orientation", "auto"),
+            quality=quality, punch_in=float(base.get("punch_in", 1.0)),
+            grade=bool(base.get("grade")), fx=base.get("fx") or {},
+            on_progress=lambda fr: holder.update(frac=fr),
+        ))
+        while not render.done():
+            await asyncio.sleep(1.5)
+            await VideoService._progress(session, job, "Rendering timeline", min(70, 15 + round(55 * holder["frac"])))
+        await render
+
+        # 2) b-roll cutaways
+        broll = [{"path": b["path"], "start": b["start"], "end": b["end"]}
+                 for b in tl_lib.track(tl, "broll") if os.path.exists(b.get("path", ""))]
+        if broll:
+            await VideoService._progress(session, job, "Adding b-roll", 78)
+            brolled = os.path.join(video_dir, f"captioned_{job.id}_broll.mp4")
+            out_path = await asyncio.to_thread(composer.insert_broll, out_path, broll, brolled, quality=quality)
+
+        # 3) graphics: keyword pops / stickers / motion GFX (rebuilt if edited) → overlay pass
+        gfx_dir = os.path.join(settings.storage_dir, "textcards", str(job.id))
+        ov_lib.ensure_library()
+        ov_cues = []
+        for g in tl_lib.track(tl, "graphic"):
+            path = VideoService._resolve_graphic(g, gfx_dir, ov_lib)
+            if path:
+                ov_cues.append({"path": path, "start": g["start"], "end": g["end"],
+                                "x": g["x"], "y": g["y"], "width": g["width"], "scale": g["scale"],
+                                "anim": g["anim"], "opacity": g["opacity"], "rotate": g["rotate"]})
+        if ov_cues:
+            await VideoService._progress(session, job, "Adding graphics", 88)
+            over = os.path.join(video_dir, f"captioned_{job.id}_ov.mp4")
+            out_path = await asyncio.to_thread(render_overlays, out_path, ov_cues, over, quality=quality)
+
+        # 4) sound effects
+        sfx_lib.ensure_library()
+        cues = []
+        for s in tl_lib.track(tl, "sfx"):
+            p = s.get("path") or sfx_lib.resolve(s.get("file", ""))
+            if p and os.path.exists(p):
+                cues.append({"path": p, "start": s["start"], "volume": s["volume"]})
+        if cues:
+            await VideoService._progress(session, job, "Adding sound effects", 93)
+            mixed = os.path.join(video_dir, f"captioned_{job.id}_sfx.mp4")
+            out_path = await asyncio.to_thread(composer.mix_sfx, out_path, cues, mixed)
+
+        # 5) music bed
+        mtrack = tl_lib.track(tl, "music")
+        if mtrack and mtrack[0].get("enabled", True):
+            m = mtrack[0]
+            bed = m["path"] if m.get("path") and os.path.exists(m.get("path", "")) else music_lib.bed_for_mood(m.get("mood"))
+            if bed:
+                await VideoService._progress(session, job, "Adding music", 97)
+                scored = os.path.join(video_dir, f"captioned_{job.id}_music.mp4")
+                out_path = await asyncio.to_thread(composer.mix_music, out_path, bed, scored, gain_db=float(m.get("gain_db", -19.0)))
+
+        job.recipe = {**(job.recipe or {}), "timeline": tl}  # persist the normalized edited timeline
+        job.outputs = [{"format": "captioned", "url": _media_url(out_path), "path": out_path}]
+        job.status = "completed"
+        job.stage = "Done"
+        job.progress = 100
+        await session.commit()
+        logger.info("Timeline-render job %s completed", job.id)
 
     @staticmethod
     async def _progress(session, job: VideoJob, stage: str, pct: int) -> None:

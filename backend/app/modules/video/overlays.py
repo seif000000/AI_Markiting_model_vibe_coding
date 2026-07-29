@@ -244,9 +244,18 @@ def save_upload(filename: str, data: bytes) -> dict:
 
 
 def resolve(file_id: str) -> Optional[str]:
-    """Map a cue's `file` id to an on-disk path, guarding against path traversal."""
+    """Map a cue's `file` id to an on-disk path, guarding against path traversal.
+
+    Accepts a full filename ('fire.png') OR a bare id ('fire') — the auto-montage's
+    semantic/emotion cues and the timeline editor use bare ids, while the library list
+    exposes '.png' filenames, so we try both."""
     if not file_id:
         return None
     name = os.path.basename(file_id)
-    path = os.path.join(library_dir(), name)
-    return path if os.path.exists(path) else None
+    ld = library_dir()
+    candidates = [name] if "." in name else [name, f"{name}.png"]
+    for cand in candidates:
+        path = os.path.join(ld, cand)
+        if os.path.exists(path):
+            return path
+    return None

@@ -9,7 +9,9 @@ from app.core.database import get_db
 from app.core.security import Role
 from app.modules.auth.deps import AuthContext, get_current_context, require_role
 from app.modules.video.formats import PLATFORM_ALIASES, SUPPORTED
-from app.modules.video.schemas import RecaptionRequest, VideoJobOut, VideoRecipe
+from app.modules.video.schemas import (
+    RecaptionRequest, TimelineRenderRequest, VideoJobOut, VideoRecipe,
+)
 from app.modules.video.service import VideoService
 
 router = APIRouter(prefix="/projects/{project_id}/video", tags=["video"])
@@ -160,6 +162,28 @@ async def recaption_video_job(
         overlays=[o.model_dump() for o in req.overlays],
         effects=req.effects,
     )
+    await db.commit()
+    background.add_task(VideoService.run_job, job.id)
+    response.headers["Location"] = f"/api/v1/projects/{project_id}/video/jobs/{job.id}"
+    return job
+
+
+@router.post("/jobs/{job_id}/render-timeline", response_model=VideoJobOut, status_code=202)
+async def render_timeline_job(
+    project_id: str,
+    job_id: str,
+    req: TimelineRenderRequest,
+    background: BackgroundTasks,
+    response: Response,
+    ctx: AuthContext = Depends(require_role(Role.EDITOR)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Render the final video from the human editor's EDITED timeline (the single source
+    of truth). Every element the auto-montage placed is in the timeline, so this re-render
+    keeps framing, grade, music, b-roll and FX — only the user's changes differ. 202 + job
+    id; poll GET /jobs/{id}."""
+    service = VideoService(db)
+    job = await service.submit_timeline_render(ctx.workspace_id, project_id, job_id, req.timeline)
     await db.commit()
     background.add_task(VideoService.run_job, job.id)
     response.headers["Location"] = f"/api/v1/projects/{project_id}/video/jobs/{job.id}"
