@@ -23,8 +23,11 @@ from app.core.logging import get_logger
 logger = get_logger(__name__)
 
 # Entry/exit animation durations (seconds). Kept short so a 1-2s sticker still animates.
+# Exits run FASTER than entrances (Remotion rule #4: ~10 vs ~20 frames).
 _IN = float(os.getenv("OVERLAY_IN_SEC", "0.35"))
-_OUT = float(os.getenv("OVERLAY_OUT_SEC", "0.30"))
+_OUT = float(os.getenv("OVERLAY_OUT_SEC", "0.22"))
+# Anything on screen longer than this gets subtle idle micro-motion (Remotion rule #7).
+_IDLE_MIN = float(os.getenv("OVERLAY_IDLE_MIN_SEC", "2.2"))
 
 
 def _ease_out_back(p: float) -> float:
@@ -35,20 +38,44 @@ def _ease_out_back(p: float) -> float:
     return 1.0 + c3 * p * p * p + c1 * p * p
 
 
+def _ease_out_cubic(p: float) -> float:
+    """0→1, decelerating — the natural 'settle into place' curve (never linear)."""
+    p = _clamp01(p)
+    return 1.0 - (1.0 - p) ** 3
+
+
+def _ease_in_cubic(p: float) -> float:
+    """0→1, accelerating — used for exits so they leave with intent."""
+    p = _clamp01(p)
+    return p * p * p
+
+
 def _clamp01(v: float) -> float:
     return 0.0 if v < 0.0 else 1.0 if v > 1.0 else v
 
 
+# ---------------------------------------------------------------------------
+# Motion presets — ported from the Remotion motion-graphics principles onto our
+# free ffmpeg/MoviePy pass (see docs/SKILLS_LIBRARY.md + the remotion skill):
+#   #1 easing always (never linear)   #2 multi-property entrances (scale+move+fade)
+#   #4 motion exits, faster than in    #7 idle micro-motion while held.
 # Each preset maps LOCAL clip time `lt` (0..dur) → (scale_mul, dx_frac, dy_frac):
 #   scale_mul – multiply the base display size (1.0 = as placed)
 #   dx_frac/dy_frac – offset the centre, as a fraction of the FRAME w/h
-# Opacity fades at the edges are added separately via cross-fade effects.
+# Opacity fades at the edges are added separately via cross-fade effects (the 3rd
+# animated property, so entrances move on scale + position + opacity together).
 def _pop(lt: float, dur: float):
+    # Entrance: eased scale overshoot + a small upward rise (multi-property).
     if lt < _IN:
-        s = 0.02 + 0.98 * _ease_out_back(_clamp01(lt / _IN))  # tiny → overshoot → settle
-    else:
-        s = 1.0
-    return s, 0.0, 0.0
+        e = _ease_out_back(_clamp01(lt / _IN))
+        s = 0.18 + 0.82 * e            # small → overshoot → settle (stays legible)
+        dy = 0.045 * (1.0 - e)         # rises up into place as it scales in
+        return s, 0.0, dy
+    # Exit: quick shrink + slight lift, accelerating out.
+    if lt > dur - _OUT:
+        e = _ease_in_cubic((lt - (dur - _OUT)) / _OUT)
+        return 1.0 - 0.14 * e, 0.0, -0.02 * e
+    return 1.0, 0.0, 0.0
 
 
 def _fade(lt: float, dur: float):
@@ -57,11 +84,31 @@ def _fade(lt: float, dur: float):
 
 def _slide(lt: float, dur: float, axis: str, sign: float, dist: float = 0.16):
     off = 0.0
+    s = 1.0
     if lt < _IN:
-        off = sign * dist * (1.0 - _clamp01(lt / _IN))          # glide in from offset → 0
+        e = _ease_out_cubic(lt / _IN)
+        off = sign * dist * (1.0 - e)           # eased glide in from offset → 0
+        s = 0.94 + 0.06 * e                     # subtle scale-in alongside the move
     elif lt > dur - _OUT:
-        off = sign * dist * _clamp01((lt - (dur - _OUT)) / _OUT)  # glide back out
-    return (1.0, off, 0.0) if axis == "x" else (1.0, 0.0, off)
+        e = _ease_in_cubic((lt - (dur - _OUT)) / _OUT)
+        off = sign * dist * 0.6 * e             # shorter, accelerating drift out
+    return (s, off, 0.0) if axis == "x" else (s, 0.0, off)
+
+
+def _idle(lt: float, dur: float):
+    """Additive sin-wave micro-motion applied ONLY while a clip is held on screen
+    (after its entrance, before its exit) and only if it lives longer than _IDLE_MIN.
+    Keeps long-lived graphics feeling alive instead of frozen (Remotion rule #7).
+    Returns (d_scale, dx_frac, dy_frac) added on top of the preset."""
+    if dur <= _IDLE_MIN:
+        return 0.0, 0.0, 0.0
+    hold_start, hold_end = _IN, dur - _OUT
+    if lt <= hold_start or lt >= hold_end:
+        return 0.0, 0.0, 0.0
+    ph = lt - hold_start
+    ds = 0.012 * math.sin(2 * math.pi * 0.18 * ph)          # ±1.2% breathing scale
+    dy = 0.006 * math.sin(2 * math.pi * 0.14 * ph + 1.0)    # ±0.6% frame vertical drift
+    return ds, 0.0, dy
 
 
 def _shake(lt: float, dur: float):
@@ -155,12 +202,15 @@ def render_overlays(
                 base_scale = (width_frac * W) / max(1, img_w)   # fit to requested display width
 
                 def size_at(lt, _m=motion, _bs=base_scale, _ex=extra, _d=cdur):
-                    sm = max(0.02, _m(lt, _d)[0])
+                    sm = max(0.02, _m(lt, _d)[0] + _idle(lt, _d)[0])  # preset + idle breathing
                     return _bs * _ex * sm
 
                 def pos_at(lt, _m=motion, _bs=base_scale, _ex=extra, _d=cdur,
                            _iw=img_w, _ih=img_h, _cx=cx, _cy=cy):
                     _, dx, dy = _m(lt, _d)
+                    ids, idx, idy = _idle(lt, _d)                     # idle drift on top
+                    dx += idx
+                    dy += idy
                     s = size_at(lt, _m, _bs, _ex, _d)
                     cw, ch = _iw * s, _ih * s
                     return ((_cx + dx) * W - cw / 2.0, (_cy + dy) * H - ch / 2.0)

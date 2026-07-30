@@ -608,9 +608,17 @@ class MoviePyComposer:
             e = min(float(dur or c["end"]), float(c["end"]))
             # cover-scale the clip to the frame and restart its clock at the window start,
             # so during [s,e] it plays from its own beginning; overlay `enable` gates it.
+            # Ken Burns (Remotion rule #6): every cutaway gets a slow push-in (1→1.08) plus
+            # a gentle pan (alternating direction per clip) so stock footage never sits static.
+            kb = max(1, int((e - s) * ofps))
+            pan = 0.02 if (i % 2) else -0.02
+            zexpr = f"min(1.0+0.08*on/{kb},1.08)"
+            xexpr = f"iw/2-(iw/zoom/2)+({pan})*iw*on/{kb}"
+            yexpr = "ih/2-(ih/zoom/2)"
             parts.append(
                 f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
-                f"fps={ofps},setpts=PTS-STARTPTS+{s:.3f}/TB[b{i}]")
+                f"fps={ofps},zoompan=z='{zexpr}':x='{xexpr}':y='{yexpr}':d=1:s={w}x{h}:fps={ofps},"
+                f"setpts=PTS-STARTPTS+{s:.3f}/TB[b{i}]")
             out = f"[v{i}]"
             parts.append(f"{last}[b{i}]overlay=enable='between(t,{s:.3f},{e:.3f})':eof_action=pass{out}")
             last = out
