@@ -1,0 +1,67 @@
+"""End-to-end integration: real ffmpeg cut → compile_plan → timeline (AI Director Task 11).
+
+Generates a tiny clip, feeds a canned Plan (no LLM), runs the REAL cut/concat, and
+asserts the output is a valid video whose length ≈ the kept segments and whose timeline
+survives timeline.normalize. Mirrors the production director_render path minus the LLM.
+"""
+import os
+import subprocess
+import uuid
+
+import pytest
+
+from app.modules.video import plan_compiler
+from app.modules.video import timeline as tl_lib
+
+FF = os.environ.get("FFMPEG_BINARY") or os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "ffmpeg.exe"))
+
+
+def _probe_duration(path):
+    exe = FF
+    out = subprocess.run(
+        [exe, "-hide_banner", "-i", path], capture_output=True, text=True).stderr
+    for line in out.splitlines():
+        if "Duration:" in line:
+            hms = line.split("Duration:")[1].split(",")[0].strip()
+            h, m, s = hms.split(":")
+            return int(h) * 3600 + int(m) * 60 + float(s)
+    return 0.0
+
+
+@pytest.mark.integration
+def test_director_cut_compile_timeline(tmp_path):
+    os.environ["FFMPEG_BINARY"] = FF
+    if not os.path.exists(FF):
+        pytest.skip("ffmpeg binary not found")
+    src = str(tmp_path / f"src_{uuid.uuid4().hex[:6]}.mp4")
+    subprocess.run([FF, "-hide_banner", "-y", "-f", "lavfi",
+                    "-i", "testsrc=s=608x1080:d=12:r=24",
+                    "-f", "lavfi", "-i", "sine=frequency=300:duration=12",
+                    "-shortest", "-pix_fmt", "yuv420p", src], capture_output=True)
+    assert os.path.exists(src)
+
+    # content map: 3 four-second segments; keep seg 2 (hook) + seg 0 → 8s cut
+    cm = {"duration": 12.0, "language": "ar", "segments": [
+        {"id": 0, "start": 0.0, "end": 4.0, "text": "مقدمة الكلام"},
+        {"id": 1, "start": 4.0, "end": 8.0, "text": "الجزء الضعيف"},
+        {"id": 2, "start": 8.0, "end": 12.0, "text": "النتيجة القوية"}]}
+    plan = {"keep": [{"segment_id": 2}, {"segment_id": 0}], "hook_segment_id": 2,
+            "caption_style": "modern_dark", "music_mood": "upbeat",
+            "chip_words": ["النتيجة"], "emphasis_words": []}
+    words = [{"word": "النتيجة", "start": 9.0, "end": 9.5},
+             {"word": "القوية", "start": 9.6, "end": 10.1},
+             {"word": "مقدمة", "start": 1.0, "end": 1.5}]
+
+    out = plan_compiler.compile_plan(plan, cm, src, words,
+                                     base={"quality": "fast"}, out_dir=str(tmp_path))
+    assert os.path.exists(out["cut_video"])
+    dur = _probe_duration(out["cut_video"])
+    assert abs(dur - 8.0) < 1.2, f"cut duration {dur} not ~8s"           # 2 kept * 4s
+    # hook-first remap: النتيجة (seg2 → out ~1.0s) comes before مقدمة (seg0 → out ~5.0s)
+    assert [w["word"] for w in out["words"][:3]] == ["النتيجة", "القوية", "مقدمة"]
+    # the compiled timeline survives normalization without losing the base clip
+    norm = tl_lib.normalize(out["timeline"])
+    assert (norm.get("base") or {}).get("source_video") == out["cut_video"]
+    chips = [g for t in norm["tracks"] if t["kind"] == "graphic" for g in t["clips"]]
+    assert any(g.get("text") == "النتيجة" for g in chips)
