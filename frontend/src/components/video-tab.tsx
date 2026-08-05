@@ -10,6 +10,7 @@ import { SfxTimeline, type SfxPlaced } from "@/components/sfx-timeline";
 import { OverlayEditor, type OverlayPlaced } from "@/components/overlay-editor";
 import { TimelineLayers } from "@/components/timeline-layers";
 import { TimelineEditor } from "@/components/timeline-editor";
+import { DirectorPlan } from "@/components/director-plan";
 
 const EMOJIS = ["🔥", "😂", "💡", "✅", "👏", "❤️", "🎯", "⚡", "🙌", "😮", "💪", "👀"];
 import { Button } from "@/components/ui/button";
@@ -41,6 +42,9 @@ export function VideoTab({ project }: { project: Project }) {
   // a music bed. `music` is a bed toggle that also works on its own.
   const [autoMontage, setAutoMontage] = useState(true);
   const [music, setMusic] = useState(true);
+  // AI Director: plan a full creative cut from a one-line goal (auto-montage only).
+  const [director, setDirector] = useState(false);
+  const [goal, setGoal] = useState("");
   const [orientation, setOrientation] = useState<"auto" | "none" | "cw" | "ccw" | "180">("auto");
   const [quality, setQuality] = useState<"high" | "fast">("high");
   const [lang, setLang] = useState("ar");
@@ -85,7 +89,11 @@ export function VideoTab({ project }: { project: Project }) {
         try {
           const updated = await api.getVideoJob(project.id, jobId);
           setJob(updated);
-          if (updated.status === "completed" || updated.status === "failed") {
+          if (
+            updated.status === "completed" ||
+            updated.status === "failed" ||
+            updated.status === "awaiting_plan_approval"
+          ) {
             stop();
             setBusy(false);
           }
@@ -145,6 +153,8 @@ export function VideoTab({ project }: { project: Project }) {
       form.append("orientation", orientation);
       form.append("quality", quality);
       form.append("auto_montage", String(autoMontage));
+      form.append("director", String(autoMontage && director));
+      form.append("goal", goal);
       // The music toggle only surfaces under Auto-Montage, so gate it on that.
       form.append("music", String(autoMontage && music));
       const created = await api.uploadVideoForCaptions(project.id, form);
@@ -443,6 +453,7 @@ export function VideoTab({ project }: { project: Project }) {
                 </span>
               </button>
               {autoMontage && (
+                <>
                 <button
                   type="button"
                   onClick={() => setMusic((v) => !v)}
@@ -460,6 +471,33 @@ export function VideoTab({ project }: { project: Project }) {
                     🎵 موسيقى خلفية هادية (بتنخفض تلقائيًا وقت الكلام)
                   </span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setDirector((v) => !v)}
+                  className="mt-3 flex w-full items-center gap-2.5 rounded-lg border border-border bg-bg/40 p-2.5 text-right"
+                >
+                  <span
+                    className={cn(
+                      "flex h-5 w-5 shrink-0 items-center justify-center rounded border",
+                      director ? "border-accent bg-accent text-white" : "border-fg-faint",
+                    )}
+                  >
+                    {director && <Check className="h-3.5 w-3.5" />}
+                  </span>
+                  <span className="text-[12px] font-medium text-fg">
+                    🎬 المخرج الذكي — يقصّ ويعمل ريل قصير من هدف بسطر واحد (يوريك الخطة قبل الرندر)
+                  </span>
+                </button>
+                {director && (
+                  <input
+                    type="text"
+                    value={goal}
+                    onChange={(e) => setGoal(e.target.value)}
+                    placeholder="هدفك في سطر: مثلاً «برومو لكورس الكيمياء للطلبة»"
+                    className="mt-2 w-full rounded-lg border border-border bg-bg/40 p-2.5 text-right text-[12px] text-fg placeholder:text-fg-faint"
+                  />
+                )}
+                </>
               )}
             </div>
             <div className="grid grid-cols-2 gap-3">
@@ -608,6 +646,16 @@ export function VideoTab({ project }: { project: Project }) {
           </Card>
         )}
 
+        {job?.status === "awaiting_plan_approval" && (
+          <DirectorPlan
+            projectId={project.id}
+            job={job}
+            onUpdate={(j) => {
+              setJob(j);
+              poll(j.id);
+            }}
+          />
+        )}
         {job?.status === "failed" && (
           <p className="mb-4 rounded-md bg-bad/10 px-3 py-2 text-sm text-bad">Render failed: {job.error}</p>
         )}

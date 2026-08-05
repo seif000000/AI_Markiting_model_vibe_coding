@@ -193,7 +193,7 @@ export interface VideoOutput {
 export interface VideoJob {
   id: string;
   project_id: string;
-  status: "pending" | "running" | "completed" | "failed";
+  status: "pending" | "running" | "completed" | "failed" | "awaiting_plan_approval";
   progress: number;
   stage: string | null;
   error: string | null;
@@ -537,6 +537,17 @@ export const api = {
     request<VideoJob>(`/projects/${projectId}/video/jobs/${jobId}/render-timeline`, {
       method: "POST",
       body: JSON.stringify({ timeline }),
+    }),
+  // AI Director: approve (→ render the creative cut) or regenerate (→ fresh plan) the
+  // Director's proposed plan while a job is `awaiting_plan_approval`.
+  approvePlan: (
+    projectId: string,
+    jobId: string,
+    body: { length_hint?: number | null; regenerate?: boolean } = {},
+  ) =>
+    request<VideoJob>(`/projects/${projectId}/video/jobs/${jobId}/approve-plan`, {
+      method: "POST",
+      body: JSON.stringify(body),
     }),
 
   // continuous SEO/GEO engine (autopilot)
