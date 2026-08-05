@@ -112,13 +112,14 @@ def plan_montage(
     if not words or duration <= 0:
         return plan
 
-    # Density scales with LENGTH: caps tuned for a 15s reel vanish on a 4-min clip
-    # (9 pops over 240s ≈ invisible). Aim ~1 pop / 5s, floored at the profile's base.
+    # Keyword pops are RARE accents, not constant clutter: on a talking-head clip a pop
+    # on every beat just repeats the caption and looks noisy. Aim ~1 pop / 14s, hard-
+    # capped low (≤ keyword_max) — the inline caption karaoke highlight carries the rest.
     if max_keywords is not None:
         kw_max = max_keywords
     else:
-        kw_max = min(64, max(int(p.get("keyword_max", 9)), round(duration / 5.0)))
-    kw_space = float(p.get("keyword_min_spacing", 2.4))
+        kw_max = max(2, min(int(p.get("keyword_max", 6)), round(duration / 16.0), 6))
+    kw_space = max(4.0, float(p.get("keyword_min_spacing", 2.4)))  # ≥4s apart, always
     kw_palette = p.get("keyword_palette", "yellow")
 
     # ---- 1) keyword pops: best word per beat, spaced out so they don't crowd ----
@@ -134,12 +135,16 @@ def plan_montage(
                 scored.append((s, i, w))
         scored.sort(key=lambda t: (-t[0], t[1]))
 
-        chosen, picks = [], []
+        chosen, picks, seen_txt = [], [], set()
         for s, i, w in scored:
             start = max(0.0, float(w["start"]))
             if any(abs(start - t) < kw_space for t in chosen):
                 continue
+            txt = _norm(str(w["word"])) or str(w["word"]).strip()
+            if txt in seen_txt:            # never pop the SAME word twice — reads as a bug
+                continue
             chosen.append(start)
+            seen_txt.add(txt)
             picks.append((start, w))
             if len(picks) >= kw_max:
                 break

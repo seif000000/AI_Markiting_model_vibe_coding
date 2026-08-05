@@ -106,26 +106,36 @@ def render_keyword(
     text_rgb, outline_rgb = _PALETTES.get(palette, _PALETTES["yellow"])
     shaped = _shape(text)
     font = _bold_font(font_px)
-    stroke = max(3, int(round(font_px * stroke_frac)))
+    stroke = max(2, int(round(font_px * stroke_frac * 0.6)))  # thinner: the box gives contrast
 
     # Measure with the stroke included so nothing clips.
     probe = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
     l, t, r, b = probe.textbbox((0, 0), shaped, font=font, stroke_width=stroke)
     tw, th = r - l, b - t
-    pad = stroke * 2 + int(font_px * 0.14)                 # room for the soft shadow
+    # A SOLID rounded box frames the word so it reads on ANY footage (bright curtains,
+    # skin, sky) instead of washing out — the fix for the faded, hard-to-read pops.
+    box_pad = int(font_px * 0.34)
+    shadow_off = max(3, int(font_px * 0.06))
+    pad = box_pad + shadow_off + 6
     W, H = tw + pad * 2, th + pad * 2
 
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    ox, oy = pad - l, pad - t
+    ox, oy = pad - l, pad - t                              # glyph occupies [pad,pad]..[pad+tw,pad+th]
+    bx0, by0 = pad - box_pad, pad - box_pad
+    bx1, by1 = pad + tw + box_pad, pad + th + box_pad
+    radius = int(box_pad * 0.85)
 
-    # 1) soft drop shadow (offset, semi-transparent) → lifts the word off the video.
-    shadow_off = max(2, int(font_px * 0.05))
-    draw.text((ox + shadow_off, oy + shadow_off), shaped, font=font,
-              fill=(0, 0, 0, 150), stroke_width=stroke, stroke_fill=(0, 0, 0, 150))
-    # 2) the word: coloured fill + thick dark outline (the reels signature).
+    # 1) the box: a soft shadow, a near-solid dark fill, and a thin accent border in the
+    #    palette colour so it looks like an intentional emphasis chip, not stray text.
+    draw.rounded_rectangle([bx0 + shadow_off, by0 + shadow_off, bx1 + shadow_off, by1 + shadow_off],
+                           radius=radius, fill=(0, 0, 0, 130))
+    draw.rounded_rectangle([bx0, by0, bx1, by1], radius=radius, fill=(15, 17, 20, 235))
+    draw.rounded_rectangle([bx0, by0, bx1, by1], radius=radius,
+                           outline=(*text_rgb, 255), width=max(2, int(font_px * 0.028)))
+    # 2) the word on top: bright coloured fill + a crisp dark outline for edge definition.
     draw.text((ox, oy), shaped, font=font, fill=(*text_rgb, 255),
-              stroke_width=stroke, stroke_fill=(*outline_rgb, 255))
+              stroke_width=stroke, stroke_fill=(10, 10, 10, 255))
 
     img.save(dst)
     return dst
