@@ -174,3 +174,100 @@ async def autodirect(captions: List[dict], duration: float) -> dict:
         effects.append("smart")
     logger.info("autodirect: %d overlay suggestion(s), smart_zoom=%s", len(overlays), "smart" in effects)
     return {"overlays": overlays, "effects": effects}
+
+
+# ── AI Director: full creative-cut planner (spec 2026-07-30) ─────────────────
+# Given the compact Content Map + the creator's one-line goal, ONE LLM call decides
+# the whole edit: hook, which segments to keep, emphasis/chip words, b-roll, music,
+# caption style, target length. Deterministic normalize_plan() guards the output so a
+# hallucinated id/time can never reach the renderer; on any failure the caller falls
+# back to the rule-based planner. The LLM decides WHAT/WHY, never pixels or timing.
+_MOODS = {"calm", "neutral", "upbeat"}
+_STYLES = {"bold_yellow", "modern_dark", "clean_white"}
+
+_DIRECTOR_SYSTEM = (
+    "You are an expert Egyptian (colloquial) short-form video editor cutting a REEL from a "
+    "talking-head clip. You get the clip's SEGMENTS (id | start-end | salience 0-1 | emotion | "
+    "text) and the creator's GOAL. Choose the strongest HOOK segment (opens the reel), then the "
+    "few segments to KEEP for a tight cut toward the target length; drop rambling/weak bits. "
+    "Pick emphasis_words (words to highlight inline), up to 4 chip_words (big on-screen accents, "
+    "must be words actually said), b-roll topics, music_mood (calm|neutral|upbeat) and "
+    "caption_style (bold_yellow|modern_dark|clean_white).\n"
+    "Return ONLY JSON, no prose:\n"
+    '{"target_seconds":<n>,"hook_segment_id":<id>,"keep":[{"segment_id":<id>,"reason":"<short>"}],'
+    '"emphasis_words":["..."],"chip_words":["..."],"broll_topics":["..."],'
+    '"music_mood":"...","caption_style":"...","reasoning":"<one paragraph>"}'
+)
+
+
+def normalize_plan(raw: Dict, content_map: Dict, length_hint: Optional[int]) -> Optional[Dict]:
+    """Validate/coerce the LLM's raw plan against the content map. Returns a safe Plan
+    dict or None (empty keep → caller falls back). Drops unknown/duplicate segment ids,
+    forces the hook to the front of keep, clamps target length, caps chips at 4, and
+    falls back music_mood→neutral / caption_style→modern_dark."""
+    if not isinstance(raw, dict):
+        return None
+    segs = {s["id"]: s for s in content_map.get("segments", [])}
+    seen, keep = set(), []
+    for item in (raw.get("keep") or []):
+        try:
+            sid = int(item.get("segment_id"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if sid in segs and sid not in seen:
+            seen.add(sid)
+            keep.append({"segment_id": sid, "reason": str(item.get("reason", ""))[:120]})
+    try:
+        hook = int(raw.get("hook_segment_id"))
+    except (TypeError, ValueError):
+        hook = None
+    if hook in segs:
+        keep = [k for k in keep if k["segment_id"] != hook]
+        keep.insert(0, {"segment_id": hook, "reason": "hook"})
+    if not keep:
+        return None
+    kept_dur = sum(segs[k["segment_id"]]["end"] - segs[k["segment_id"]]["start"] for k in keep)
+    dur = float(content_map.get("duration", kept_dur))
+    target = float(length_hint) if length_hint else max(5.0, min(kept_dur, dur))
+    mood = str(raw.get("music_mood", "")).strip().lower()
+    style = str(raw.get("caption_style", "")).strip().lower()
+    return {
+        "target_seconds": round(target, 1),
+        "hook_segment_id": keep[0]["segment_id"],
+        "keep": keep,
+        "emphasis_words": [str(w).strip() for w in (raw.get("emphasis_words") or [])][:12],
+        "chip_words": [str(w).strip() for w in (raw.get("chip_words") or []) if str(w).strip()][:4],
+        "broll_topics": [str(w).strip() for w in (raw.get("broll_topics") or [])][:6],
+        "music_mood": mood if mood in _MOODS else "neutral",
+        "caption_style": style if style in _STYLES else "modern_dark",
+        "reasoning": str(raw.get("reasoning", ""))[:600],
+    }
+
+
+async def plan_edit(
+    content_map: Dict, goal: str, length_hint: Optional[int] = None, *, timeout: float = 25.0
+) -> Optional[Dict]:
+    """One structured LLM call → a validated creative-cut Plan (or None on any failure).
+    Never raises; the caller falls back to the rule-based planner when this returns None."""
+    segs = content_map.get("segments") or []
+    if not segs:
+        return None
+    menu = "\n".join(
+        f'{s["id"]} | {s["start"]:.1f}-{s["end"]:.1f} | sal {s["salience"]:.2f} | '
+        f'{s["emotion"]} | {s["text"]}' for s in segs)
+    user = (f"GOAL: {goal or '(none — infer a strong marketing reel)'}\n"
+            f"TARGET LENGTH: {length_hint or 'you decide (30-90s)'} seconds\n"
+            f"CLIP LENGTH: {content_map.get('duration', 0):.0f}s\n\nSEGMENTS:\n{menu}")
+    try:
+        res = await asyncio.wait_for(
+            get_llm_gateway().prompt(user, system=_DIRECTOR_SYSTEM, temperature=0.3),
+            timeout=timeout)
+        raw = extract_json(getattr(res, "text", ""), default={}) or {}
+    except Exception as exc:  # noqa: BLE001 — no key / timeout / provider error
+        logger.info("plan_edit skipped (%s)", exc)
+        return None
+    plan = normalize_plan(raw, content_map, length_hint)
+    if plan:
+        logger.info("plan_edit: keep=%d hook=%s target=%ss", len(plan["keep"]),
+                    plan["hook_segment_id"], plan["target_seconds"])
+    return plan
