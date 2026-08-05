@@ -137,6 +137,10 @@ class VideoService:
             "source_video": dest,
             "language": opts.get("language", "ar"),
             "auto_montage": auto,
+            # AI Director: plan a full creative cut from a one-line goal (auto-montage only).
+            "director": bool(opts.get("director")) and auto,
+            "goal": opts.get("goal", ""),
+            "length_hint": opts.get("length_hint"),
             "music": bool(opts.get("music", auto)),   # music on by default in auto mode
             "effects": effects,
             # Auto-montage fills the 9:16 frame with the speaker (base punch-in) — a
@@ -262,6 +266,28 @@ class VideoService:
             VideoJob(workspace_id=workspace_id, project_id=project_id, status="pending", recipe=recipe)
         )
 
+    async def approve_plan(
+        self, workspace_id: str, project_id: str, job_id: str, *,
+        length_hint: Optional[int] = None, regenerate: bool = False,
+    ) -> VideoJob:
+        """Approve (→ render the cut) or regenerate (→ propose a fresh plan) the AI
+        Director's proposal. The job must already be `awaiting_plan_approval`. Mutates
+        the SAME job (the caller commits + re-runs it)."""
+        job = await self.get_scoped(workspace_id, job_id)  # tenant check
+        recipe = dict(job.recipe or {})
+        if not recipe.get("plan"):
+            raise BadRequestError("This job has no AI Director plan to approve.")
+        if length_hint is not None:
+            recipe["length_hint"] = length_hint
+        recipe["mode"] = "director_replan" if regenerate else "director_render"
+        if not regenerate:
+            recipe["plan_approved"] = True
+        job.recipe = recipe
+        job.status = "pending"
+        job.stage = "Queued"
+        job.progress = 5
+        return job
+
     async def autodirect(self, workspace_id: str, job_id: str) -> dict:
         """Ask the AI Director (LLM) to auto-plan sticker overlays + effects for a
         captioned job, returning suggestions for the user to tweak on the timeline.
@@ -290,6 +316,10 @@ class VideoService:
                     await VideoService._execute_caption_upload(session, repo, job)
                 elif mode == "timeline_render":
                     await VideoService._execute_timeline_render(session, repo, job)
+                elif mode == "director_render":
+                    await VideoService._execute_director_render(session, repo, job)
+                elif mode == "director_replan":
+                    await VideoService._execute_director_replan(session, repo, job)
                 else:
                     await VideoService._execute(session, repo, job)
             except Exception as exc:  # noqa: BLE001
@@ -501,6 +531,9 @@ class VideoService:
             # Scenes (cut points), person presence, ranked highlight moments and the
             # speaker's on-screen EMOTION. Drives sparse, content-matched motion FX +
             # the right reaction emoji at the right time. All best-effort — never blocks.
+            scenes: list = []
+            highlights: list = []
+            emos: list = []
             try:
                 from app.modules.video import vision as vision_lib
                 from app.modules.video import emotion as emotion_lib
@@ -546,6 +579,42 @@ class VideoService:
             except Exception as exc:  # noqa: BLE001 — vision analysis is a bonus, never required
                 logger.warning("AI vision analysis skipped: %s", exc)
                 auto_fx = {"progress_bar": True}
+
+            # ── AI DIRECTOR (opt-in): plan a full creative cut from the one-line goal,
+            # then PAUSE for approval. Best-effort — if the LLM is unavailable or returns
+            # nothing usable, we fall straight through to the rule-based montage below so
+            # the user always gets a video. See docs/superpowers/specs/2026-07-30-ai-director-design.md.
+            if recipe.get("director") and not recipe.get("plan_approved"):
+                await VideoService._progress(session, job, "AI Director planning the cut", 52)
+                director_plan = None
+                content_map_obj = None
+                try:
+                    from app.modules.video import content_map as cmap_lib
+                    from app.modules.video.director import plan_edit
+                    content_map_obj = cmap_lib.build_content_map(
+                        words_data, duration, language=recipe.get("language", "ar"),
+                        scenes=scenes, highlights=highlights,
+                        emotions=[{"t": e["t"], "emotion": e["emotion"]} for e in emos],
+                        beats=beats)
+                    director_plan = await plan_edit(
+                        content_map_obj, recipe.get("goal", ""), recipe.get("length_hint"))
+                except Exception as exc:  # noqa: BLE001 — planning is best-effort
+                    logger.warning("director planning skipped: %s", exc)
+                if director_plan and content_map_obj:
+                    gfx_dir = os.path.join(settings.storage_dir, "director", str(job.id))
+                    preview = VideoService._director_preview(source, director_plan, content_map_obj, gfx_dir)
+                    job.recipe = {**(job.recipe or {}), "plan": director_plan,
+                                  "content_map": content_map_obj, "words_data": words_data,
+                                  "plan_preview": preview}
+                    job.status = "awaiting_plan_approval"
+                    job.stage = "Plan ready"
+                    job.progress = 55
+                    await session.commit()
+                    logger.info("director: plan proposed for job %s (keep=%d) — awaiting approval",
+                                job.id, len(director_plan["keep"]))
+                    return
+                logger.info("director: no usable plan — falling back to rule-based montage")
+
             # keyword pops → transparent PNGs sized to a CONSTANT on-screen height
             kw_dir = os.path.join(settings.storage_dir, "textcards", str(job.id))
             for k in plan.get("keywords", []):
@@ -770,6 +839,101 @@ class VideoService:
         p = g.get("path")
         if p and os.path.exists(p):
             return p
+        return None
+
+    @staticmethod
+    async def _execute_director_render(session, repo: VideoJobRepository, job: VideoJob) -> None:
+        """Compile the APPROVED Director plan (cut → remap → timeline recipe) then render via
+        the SAME timeline path. On a cut failure, fall back to the full-clip rule-based montage
+        so the user still gets a video."""
+        from app.modules.video import plan_compiler
+        recipe = job.recipe or {}
+        plan = recipe.get("plan")
+        cm = recipe.get("content_map")
+        words = recipe.get("words_data") or []
+        source = recipe.get("source_video")
+        if not (plan and cm and source and os.path.exists(source)):
+            raise BadRequestError("The Director plan or its source video is no longer available.")
+        gfx_dir = os.path.join(settings.storage_dir, "director", str(job.id))
+        await VideoService._progress(session, job, "Cutting to the plan", 20)
+        try:
+            compiled = plan_compiler.compile_plan(
+                plan, cm, source, words,
+                base={"quality": recipe.get("quality", "high"),
+                      "punch_in": recipe.get("punch_in", 1.5),
+                      "grade": bool(recipe.get("grade", True)),
+                      "effects": list(recipe.get("effects") or ["smart"]),
+                      "reframe": bool(recipe.get("reframe")),
+                      "orientation": recipe.get("orientation", "auto")},
+                out_dir=gfx_dir)
+        except plan_compiler.CompileError as exc:
+            logger.warning("director cut failed (%s); falling back to full-clip montage", exc)
+            job.recipe = {**recipe, "mode": "caption_upload", "director": False, "plan_approved": False}
+            await session.commit()
+            return await VideoService._execute_caption_upload(session, repo, job)
+        job.recipe = {**recipe, "mode": "timeline_render", "timeline": compiled["timeline"]}
+        await session.commit()
+        return await VideoService._execute_timeline_render(session, repo, job)
+
+    @staticmethod
+    async def _execute_director_replan(session, repo: VideoJobRepository, job: VideoJob) -> None:
+        """Regenerate the plan (fresh take / new length hint) → back to awaiting approval."""
+        from app.modules.video.director import plan_edit
+        recipe = job.recipe or {}
+        cm = recipe.get("content_map")
+        source = recipe.get("source_video")
+        plan = await plan_edit(cm, recipe.get("goal", ""), recipe.get("length_hint")) if cm else None
+        if not plan:
+            logger.info("director replan produced nothing; keeping the previous plan")
+            job.status = "awaiting_plan_approval"
+            job.stage = "Plan ready"
+            await session.commit()
+            return
+        gfx_dir = os.path.join(settings.storage_dir, "director", str(job.id))
+        preview = VideoService._director_preview(source, plan, cm, gfx_dir)
+        job.recipe = {**recipe, "mode": "caption_upload", "plan": plan, "plan_preview": preview}
+        job.status = "awaiting_plan_approval"
+        job.stage = "Plan ready"
+        job.progress = 55
+        await session.commit()
+
+    @staticmethod
+    def _director_preview(source_video: str, plan: dict, content_map: dict, out_dir: str) -> dict:
+        """Cheap approval preview: the kept-segment outline + one thumbnail per kept segment
+        (best-effort — thumbnails degrade to [] and NEVER raise)."""
+        segs = {s["id"]: s for s in content_map.get("segments", [])}
+        outline, thumbs = [], []
+        for k in plan.get("keep", []):
+            s = segs.get(k["segment_id"])
+            if not s:
+                continue
+            outline.append({"segment_id": s["id"], "start": s["start"], "end": s["end"],
+                            "text": s["text"]})
+            thumb = VideoService._extract_thumb(source_video, (s["start"] + s["end"]) / 2.0, out_dir)
+            if thumb:
+                thumbs.append(thumb)
+        return {"outline": outline, "target_seconds": plan.get("target_seconds"),
+                "reasoning": plan.get("reasoning", ""), "thumbnails": thumbs}
+
+    @staticmethod
+    def _extract_thumb(source_video: str, t: float, out_dir: str):
+        """One ffmpeg frame at time t → a media URL, or None on any failure."""
+        try:
+            import subprocess
+            import uuid
+
+            from app.providers.video.composer import _bind_ffmpeg
+            _bind_ffmpeg()
+            exe = os.environ.get("FFMPEG_BINARY", "ffmpeg")
+            os.makedirs(out_dir, exist_ok=True)
+            dst = os.path.join(out_dir, f"thumb_{uuid.uuid4().hex[:8]}.jpg")
+            cmd = [exe, "-hide_banner", "-y", "-ss", f"{max(0.0, t):.2f}",
+                   "-i", os.path.abspath(source_video), "-frames:v", "1",
+                   "-vf", "scale=240:-1", dst]
+            if subprocess.run(cmd, capture_output=True, text=True).returncode == 0 and os.path.exists(dst):
+                return _media_url(dst)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("thumb extract skipped (%s)", exc)
         return None
 
     @staticmethod
