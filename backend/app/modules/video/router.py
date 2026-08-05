@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import List
+from typing import List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Response, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,7 +10,7 @@ from app.core.security import Role
 from app.modules.auth.deps import AuthContext, get_current_context, require_role
 from app.modules.video.formats import PLATFORM_ALIASES, SUPPORTED
 from app.modules.video.schemas import (
-    RecaptionRequest, TimelineRenderRequest, VideoJobOut, VideoRecipe,
+    ApprovePlanRequest, RecaptionRequest, TimelineRenderRequest, VideoJobOut, VideoRecipe,
 )
 from app.modules.video.service import VideoService
 
@@ -57,6 +57,9 @@ async def upload_video_for_captions(
     trim_silence: bool = Form(False, description="Auto-cut long silent gaps to tighten the pace"),
     auto_montage: bool = Form(False, description="One-click pro montage: silence-cut + punch-in zoom + bold captions + keyword pops + auto SFX + music bed"),
     music: bool = Form(True, description="Add a background-music bed (auto-ducked under the voice). Applies in auto-montage or on its own"),
+    director: bool = Form(False, description="AI Director: plan a full creative cut from a one-line goal (auto-montage only)"),
+    goal: str = Form("", description="One-line creative brief for the AI Director (e.g. 'promo for my course')"),
+    length_hint: Optional[int] = Form(None, description="Target length in seconds (30/60/90); null = the Director decides"),
     ctx: AuthContext = Depends(require_role(Role.EDITOR)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -77,6 +80,9 @@ async def upload_video_for_captions(
             "trim_silence": trim_silence,
             "auto_montage": auto_montage,
             "music": music,
+            "director": director,
+            "goal": goal,
+            "length_hint": length_hint,
         },
     )
     await db.commit()
@@ -184,6 +190,28 @@ async def render_timeline_job(
     id; poll GET /jobs/{id}."""
     service = VideoService(db)
     job = await service.submit_timeline_render(ctx.workspace_id, project_id, job_id, req.timeline)
+    await db.commit()
+    background.add_task(VideoService.run_job, job.id)
+    response.headers["Location"] = f"/api/v1/projects/{project_id}/video/jobs/{job.id}"
+    return job
+
+
+@router.post("/jobs/{job_id}/approve-plan", response_model=VideoJobOut, status_code=202)
+async def approve_plan_job(
+    project_id: str,
+    job_id: str,
+    req: ApprovePlanRequest,
+    background: BackgroundTasks,
+    response: Response,
+    ctx: AuthContext = Depends(require_role(Role.EDITOR)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Approve (or regenerate) the AI Director's proposed plan. On approve → the full
+    render runs; on regenerate → a fresh plan is proposed. 202 + job id; poll GET /jobs/{id}."""
+    service = VideoService(db)
+    job = await service.approve_plan(
+        ctx.workspace_id, project_id, job_id,
+        length_hint=req.length_hint, regenerate=req.regenerate)
     await db.commit()
     background.add_task(VideoService.run_job, job.id)
     response.headers["Location"] = f"/api/v1/projects/{project_id}/video/jobs/{job.id}"

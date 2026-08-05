@@ -65,6 +65,18 @@ class RecaptionRequest(BaseModel):
     effects: Optional[List[str]] = Field(default=None, max_length=10)
 
 
+class DirectorGoal(BaseModel):
+    """One-line creative brief for the AI Director + optional length hint (seconds)."""
+    goal: str = ""
+    length_hint: Optional[int] = None
+
+
+class ApprovePlanRequest(BaseModel):
+    """Approve (or regenerate) the AI Director's proposed plan before the full render."""
+    length_hint: Optional[int] = None
+    regenerate: bool = False
+
+
 class TimelineRenderRequest(BaseModel):
     """The full edited montage timeline (base + tracks + clips) to render into the final
     video. Loosely typed on purpose — the server's timeline.normalize() clamps/validates
