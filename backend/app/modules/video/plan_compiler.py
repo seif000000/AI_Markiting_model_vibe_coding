@@ -1,0 +1,125 @@
+"""Plan Compiler — the AI Director's execution layer (deterministic).
+
+Takes an approved Plan (from director.plan_edit) + the Content Map + the source video
+and produces the finished-cut inputs the EXISTING renderer already understands:
+  1. cut the base to the kept segments in plan order (hook first) via ffmpeg concat,
+  2. remap every word's timing onto the new, shorter timeline,
+  3. emit the existing timeline recipe (captions + keyword chips + music mood + style).
+
+The LLM never touches this — timing math and pixels live here, guarded by tests.
+See docs/superpowers/specs/2026-07-30-ai-director-design.md §8.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import uuid
+from typing import Dict, List
+
+from app.core.logging import get_logger
+from app.domain.ports.media import WordTiming
+from app.modules.video.captioning import group_into_phrases
+from app.modules.video.timeline import build_timeline
+
+logger = get_logger(__name__)
+
+
+class CompileError(Exception):
+    """Raised when the deterministic cut/concat fails — caller falls back to rule-based."""
+
+
+def ordered_segments(plan: Dict, content_map: Dict) -> List[Dict]:
+    """Kept segments in PLAN order (hook first), each with accumulated output offsets:
+    {id, src_start, src_end, out_start, out_end}."""
+    segs = {s["id"]: s for s in content_map.get("segments", [])}
+    out: List[Dict] = []
+    off = 0.0
+    for k in plan.get("keep", []):
+        s = segs.get(k["segment_id"])
+        if not s:
+            continue
+        dur = float(s["end"]) - float(s["start"])
+        out.append({"id": s["id"], "src_start": float(s["start"]), "src_end": float(s["end"]),
+                    "out_start": round(off, 3), "out_end": round(off + dur, 3)})
+        off += dur
+    return out
+
+
+def remap_words(words: List[Dict], ordered: List[Dict]) -> List[Dict]:
+    """Map source-time words onto the cut timeline, emitting them in OUTPUT order
+    (hook segment first). Words in no kept segment are dropped."""
+    out: List[Dict] = []
+    for seg in ordered:
+        shift = seg["out_start"] - seg["src_start"]
+        for w in words:
+            ws, we = float(w["start"]), float(w["end"])
+            if ws >= seg["src_start"] and we <= seg["src_end"]:
+                out.append({"word": str(w["word"]), "start": round(ws + shift, 3),
+                            "end": round(we + shift, 3)})
+    return out
+
+
+def _ffmpeg_cut_concat(ordered: List[Dict], source_video: str, out_path: str) -> str:
+    """Cut each kept segment then concat (demuxer) into out_path. Raises CompileError."""
+    exe = os.environ.get("FFMPEG_BINARY", "ffmpeg")
+    d = os.path.dirname(os.path.abspath(out_path)) or "."
+    os.makedirs(d, exist_ok=True)
+    parts: List[str] = []
+    for i, seg in enumerate(ordered):
+        part = os.path.join(d, f"_part_{i}_{uuid.uuid4().hex[:6]}.mp4")
+        cmd = [exe, "-hide_banner", "-y", "-ss", f'{seg["src_start"]:.3f}',
+               "-to", f'{seg["src_end"]:.3f}', "-i", os.path.abspath(source_video),
+               "-c:v", "h264_nvenc", "-c:a", "aac", "-pix_fmt", "yuv420p",
+               "-movflags", "+faststart", part]
+        if subprocess.run(cmd, capture_output=True, text=True).returncode != 0:
+            raise CompileError(f"cut failed for segment {seg['id']}")
+        parts.append(part)
+    listfile = os.path.join(d, f"_cut_{uuid.uuid4().hex[:8]}.txt")
+    with open(listfile, "w", encoding="utf-8") as fh:
+        for p in parts:
+            fh.write(f"file '{os.path.abspath(p)}'\n")
+    cc = [exe, "-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", listfile,
+          "-c", "copy", "-movflags", "+faststart", os.path.abspath(out_path)]
+    if subprocess.run(cc, capture_output=True, text=True).returncode != 0:
+        raise CompileError("concat failed")
+    return out_path
+
+
+def _chips(chip_words: List[str], words: List[Dict]) -> List[Dict]:
+    """Turn chip_words into keyword-graphic clips at the (remapped) time each is said."""
+    out: List[Dict] = []
+    for w in (chip_words or []):
+        hit = next((x for x in words if w and w in str(x["word"])), None)
+        if hit:
+            out.append({"gtype": "keyword", "text": w, "palette": "yellow",
+                        "start": round(float(hit["start"]), 3), "end": round(float(hit["start"]) + 1.4, 3),
+                        "x": 0.5, "y": 0.24, "width": 0.4, "scale": 1.0,
+                        "anim": "pop", "opacity": 1.0, "rotate": 0.0})
+    return out
+
+
+def compile_plan(plan: Dict, content_map: Dict, source_video: str, words: List[Dict],
+                 base: Dict, out_dir: str) -> Dict:
+    """Cut the base to the plan, remap timings, and emit the existing timeline recipe.
+    Returns {cut_video, timeline, words}. Raises CompileError on an empty plan / ffmpeg
+    failure so the caller can fall back to the rule-based path."""
+    ordered = ordered_segments(plan, content_map)
+    if not ordered:
+        raise CompileError("no kept segments")
+    total = ordered[-1]["out_end"]
+    os.makedirs(out_dir, exist_ok=True)
+    cut_video = os.path.join(out_dir, f"director_cut_{uuid.uuid4().hex[:8]}.mp4")
+    _ffmpeg_cut_concat(ordered, source_video, cut_video)
+    rw = remap_words(words, ordered)
+    phrases = group_into_phrases([WordTiming(w["word"], w["start"], w["end"]) for w in rw], 3)
+    timeline = build_timeline(
+        source_video=cut_video, duration=total,
+        base={**base, "source_video": cut_video, "duration": total,
+              "caption_style": plan.get("caption_style", "modern_dark")},
+        captions=[{"start": p["start"], "end": p["end"], "text": p["text"]} for p in phrases],
+        graphics=_chips(plan.get("chip_words"), rw), sfx=[],
+        music={"mood": plan.get("music_mood", "neutral"), "gain_db": -20.0, "enabled": True},
+        broll=[])
+    logger.info("compile_plan: %d seg → %.1fs cut, %d phrases, %d chips",
+                len(ordered), total, len(phrases), len(_chips(plan.get("chip_words"), rw)))
+    return {"cut_video": cut_video, "timeline": timeline, "words": rw}
