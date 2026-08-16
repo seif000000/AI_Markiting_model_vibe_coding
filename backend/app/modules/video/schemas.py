@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -100,3 +100,31 @@ class VideoJobOut(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class VideoSourceOut(BaseModel):
+    """One uploaded source video, understood once (Task 10). `layers_ok` is derived
+    from `understanding["layers_ok"]` by the router — we never serialize the whole
+    (large) understanding artifact over the wire."""
+
+    id: str
+    project_id: str
+    status: str
+    stage: Optional[str] = None
+    progress: int = 0
+    error: Optional[str] = None
+    duration: float
+    goal: str = ""
+    layers_ok: Dict[str, bool] = Field(default_factory=dict)
+
+    class Config:
+        from_attributes = True
+
+
+class VideoOutputOut(VideoJobOut):
+    """One planned/rendered output (full montage or reel) for a source."""
+
+    kind: str
+    title: Optional[str] = None
+    hook_text: Optional[str] = None
+    plan_reason: Optional[str] = None

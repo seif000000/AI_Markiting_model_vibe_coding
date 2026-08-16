@@ -202,17 +202,22 @@ class VideoService:
         )
         return await self.sources.add(source)
 
-    async def list_outputs(self, workspace_id: str, source_id: str) -> List[VideoJob]:
-        """Every planned/rendered output for one source, tenant-checked, full montage
-        first then reels (`_order_outputs`)."""
-        from sqlalchemy import select
-
+    async def get_source(self, workspace_id: str, source_id: str) -> VideoSource:
+        """Tenant-checked single-source fetch, e.g. for `GET /sources/{id}`."""
         source = await self.sources.get(source_id)
         if source is None:
             raise NotFoundError("Video source not found.")
         if source.workspace_id != workspace_id:
             raise ForbiddenError("This video source belongs to another workspace.")
-        result = await self.session.execute(select(VideoJob).where(VideoJob.source_id == source_id))
+        return source
+
+    async def list_outputs(self, workspace_id: str, source_id: str) -> List[VideoJob]:
+        """Every planned/rendered output for one source, tenant-checked, full montage
+        first then reels (`_order_outputs`)."""
+        from sqlalchemy import select
+
+        source = await self.get_source(workspace_id, source_id)
+        result = await self.session.execute(select(VideoJob).where(VideoJob.source_id == source.id))
         jobs = list(result.scalars().all())
         return VideoService._order_outputs(jobs)
 
