@@ -13,6 +13,16 @@ arabic-reshaper    # join Arabic letters for captions (MoviePy fallback path)
 python-bidi        # right-to-left caption layout (MoviePy fallback path)
 opencv-python-headless  # face detection (YuNet) for 9:16 auto-reframe + auto-orientation
 
+# ── Vision captioning (heavy — pulls PyTorch if not already present) ──
+# Free/local "what is on screen" layer (Florence-2, MIT license). Optional: the
+# factory in app/providers/vision/__init__.py returns None when these aren't
+# installed or the weights aren't present, so the rest of the app runs fine
+# without them.
+torch              # Florence-2 runtime (may already be pulled in by openai-whisper)
+transformers       # loads microsoft/Florence-2-large
+timm               # Florence-2 vision backbone dependency
+einops             # Florence-2 attention ops dependency
+
 # ── Optional GPU acceleration (NVIDIA) ─────────────────────────
 # Installs the cuBLAS + cuDNN DLLs faster-whisper needs to run on 'cuda'. Skip on
 # CPU-only machines — the app falls back to CPU int8 automatically. (~1.5GB.)
