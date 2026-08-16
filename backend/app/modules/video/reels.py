@@ -201,8 +201,10 @@ def normalize_reel_plan(raw: Dict, understanding: Dict) -> Optional[Dict]:
         return None
     valid_ids = {s["id"] for s in (understanding.get("speech") or {}).get("segments") or []}
 
+    keep_raw = raw.get("keep")
+    keep_raw = keep_raw if isinstance(keep_raw, list) else []
     seen, keep = set(), []
-    for item in (raw.get("keep") or []):
+    for item in keep_raw:
         if not isinstance(item, dict):
             continue
         try:
@@ -237,6 +239,11 @@ def normalize_reel_plan(raw: Dict, understanding: Dict) -> Optional[Dict]:
         target = MIN_LEN
     target = max(MIN_LEN, min(MAX_LEN, target))
 
+    emphasis_raw = raw.get("emphasis_words")
+    emphasis_raw = emphasis_raw if isinstance(emphasis_raw, list) else []
+    chip_raw = raw.get("chip_words")
+    chip_raw = chip_raw if isinstance(chip_raw, list) else []
+
     return {
         "title": str(raw.get("title", ""))[:120],
         "keep": keep,
@@ -249,8 +256,8 @@ def normalize_reel_plan(raw: Dict, understanding: Dict) -> Optional[Dict]:
         "profile": profile if profile in _PROFILES else "talk",
         "music_mood": mood if mood in _MOODS else "neutral",
         "caption_style": style if style in _STYLES else "bold_yellow",
-        "emphasis_words": [str(w).strip() for w in (raw.get("emphasis_words") or [])][:12],
-        "chip_words": [str(w).strip() for w in (raw.get("chip_words") or []) if str(w).strip()][:4],
+        "emphasis_words": [str(w).strip() for w in emphasis_raw][:12],
+        "chip_words": [str(w).strip() for w in chip_raw if str(w).strip()][:4],
         "why": str(raw.get("why", ""))[:300],
     }
 
@@ -302,6 +309,9 @@ async def plan_reels(
         return []
     n = max(0, int(max_reels or 0))
     if n == 0:
+        # Legitimate empty return, NOT a failure path: max_reels_for(<60s) is 0 by
+        # design, so a short video correctly gets zero reels even though candidate
+        # windows exist. Every OTHER empty/exception route below falls back instead.
         return []
     segs_by_id = {s["id"]: s for s in (understanding.get("speech") or {}).get("segments") or []}
 
@@ -328,15 +338,17 @@ async def plan_reels(
         )
         data = extract_json(getattr(res, "text", ""), default={}) or {}
         raw_reels = data.get("reels") if isinstance(data, dict) else None
-    except Exception as exc:  # noqa: BLE001 — no key / timeout / provider error
+        raw_reels = raw_reels if isinstance(raw_reels, list) else []
+
+        out: List[Dict] = []
+        for r in raw_reels[:n]:
+            plan = normalize_reel_plan(r, understanding)
+            if plan:
+                out.append(plan)
+    except Exception as exc:  # noqa: BLE001 — no key / timeout / provider error / wrong-shaped JSON
         logger.info("plan_reels skipped (%s), falling back to top candidates", exc)
         return _fallback_reels(understanding, n)
 
-    out: List[Dict] = []
-    for r in (raw_reels or [])[:n]:
-        plan = normalize_reel_plan(r, understanding)
-        if plan:
-            out.append(plan)
     if not out:
         logger.info("plan_reels: LLM returned no usable reels, falling back to top candidates")
         return _fallback_reels(understanding, n)

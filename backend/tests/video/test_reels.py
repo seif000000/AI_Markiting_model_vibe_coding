@@ -140,3 +140,37 @@ def test_plan_reels_falls_back_deterministically_when_the_llm_dies(monkeypatch):
     assert 1 <= len(out) <= 2                       # user still gets reels
     assert all(r["hook"]["type"] == "spoken" for r in out)
     assert all(r["keep"] for r in out)
+
+
+def test_plan_reels_falls_back_when_reels_is_an_object_not_a_list(monkeypatch):
+    payload = '{"reels": {"0": {"keep": [{"segment_id": 2}]}}}'
+    class _Res: text = payload
+    class _GW:
+        async def prompt(self, user, system=None, temperature=0.4): return _Res()
+    monkeypatch.setattr(reels, "get_llm_gateway", lambda: _GW())
+    out = asyncio.run(reels.plan_reels(U, "", max_reels=2))
+    assert 1 <= len(out) <= 2
+    assert all(r["hook"]["type"] == "spoken" for r in out)
+    assert all(r["keep"] for r in out)
+
+
+def test_plan_reels_falls_back_when_keep_is_a_scalar_not_a_list(monkeypatch):
+    payload = '{"reels": [{"keep": 5, "hook": {"type": "spoken", "segment_id": 2}}]}'
+    class _Res: text = payload
+    class _GW:
+        async def prompt(self, user, system=None, temperature=0.4): return _Res()
+    monkeypatch.setattr(reels, "get_llm_gateway", lambda: _GW())
+    out = asyncio.run(reels.plan_reels(U, "", max_reels=2))
+    assert 1 <= len(out) <= 2
+    assert all(r["hook"]["type"] == "spoken" for r in out)
+    assert all(r["keep"] for r in out)
+
+
+def test_plan_reels_falls_back_when_the_llm_returns_an_empty_reels_list(monkeypatch):
+    payload = '{"reels": []}'
+    class _Res: text = payload
+    class _GW:
+        async def prompt(self, user, system=None, temperature=0.4): return _Res()
+    monkeypatch.setattr(reels, "get_llm_gateway", lambda: _GW())
+    out = asyncio.run(reels.plan_reels(U, "", max_reels=2))
+    assert 1 <= len(out) <= 2
