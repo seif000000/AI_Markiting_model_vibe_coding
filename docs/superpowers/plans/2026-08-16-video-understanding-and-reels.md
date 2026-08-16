@@ -205,7 +205,7 @@ State which files changed and paste the pytest summary line. Do **not** run `git
   - `total_duration(vclips: List[Dict]) -> float`
   - `out_to_src(vclips: List[Dict], t: float) -> Optional[Tuple[str, float]]` — output time → `(src, src_time)`; `None` when `t` lands in no clip.
   - `src_to_out(vclips: List[Dict], src: str, st: float) -> Optional[float]` — first clip containing `(src, st)`; `None` if the footage was removed.
-  - `ripple(timeline: Dict, new_video_clips: List[Dict]) -> Dict` — returns a new timeline whose `video` track is `new_video_clips` (normalized) and whose `caption`/`graphic`/`sfx`/`broll` clips have been re-timed; unmappable clips are dropped. The `music` track and `base` pass through untouched.
+  - `ripple(timeline: Dict, new_video_clips: List[Dict]) -> Dict` — returns a new timeline whose `video` track is `new_video_clips` (normalized) and whose `caption`/`graphic`/`sfx`/`broll` clips have been re-timed; unmappable clips are dropped. The `music` track passes through untouched. `base` is **deep-copied**, and its `fx.glitch_beats` / `fx.shake_beats` / `fx.blur_cuts` — which are output times, not track clips — are re-timed the same way, dropping beats whose footage is gone; every other `base` key is unchanged. Clip output ranges are **half-open** `[out_start, out_end)` (last clip inclusive) so a clip starting exactly on a cut belongs to the incoming piece.
 - Invariants (property-tested): total duration == Σ video-clip durations · no clip outside `[0, total]` · removing a video clip removes exactly the layer clips inside it · order preserved within a surviving video clip · unchanged video track ⇒ identity.
 - Consumed by: Tasks 4, 12.
 

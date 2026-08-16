@@ -319,9 +319,22 @@ When video clips are trimmed, removed or reordered:
 2. For every clip on `caption`/`graphic`/`sfx`/`broll`: map its old output time → source time
    (via the **old** video track) → new output time (via the **new** video track).
 3. Drop clips whose source time no longer survives.
+4. Re-time `base.fx.glitch_beats` / `shake_beats` / `blur_cuts` the same way, dropping beats
+   whose footage is gone. Every other `base` key passes through untouched.
 
 This is `plan_compiler.remap_words` generalized from words to all tracks — the same arithmetic,
 already written and tested.
+
+**Why step 4 exists** (added 2026-08-16 after review): those three lists are **output** times
+stored on `base`, not on a track. Left alone, a glitch placed on the word "خطير" fires on
+unrelated footage after a cut, and every beat past the new duration gets clamped by `normalize()`
+onto the final frame — several effects landing on one frame at once. Rippling them is three
+lines and is the only way the visual FX stay where the editor put them.
+
+**Boundary convention.** Clip output ranges are treated as **half-open** `[out_start, out_end)`,
+with the last clip inclusive at its end. Without this, a caption whose start sits exactly on a cut
+is attributed to the *outgoing* piece and is dropped or lands zero-length — and a cut track is
+non-contiguous by construction, so this is the common case, not an edge case.
 
 **Invariants (property-tested):**
 - total duration == Σ video clip durations
