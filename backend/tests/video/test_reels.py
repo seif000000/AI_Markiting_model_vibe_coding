@@ -1,3 +1,5 @@
+import asyncio
+
 from app.modules.video import reels
 
 
@@ -86,3 +88,55 @@ def test_chapter_boundary_containment_no_segment_id_in_two_windows():
         assert win["start"] == min(s["start"] for s in kept)
         assert win["end"] == max(s["end"] for s in kept)
     assert len(seen_ids) == len(set(seen_ids)), "no segment id should appear in more than one window"
+
+
+U = _u(n_segments=30, salience={i: 0.9 - i * 0.02 for i in range(30)})
+
+RAW = {"title": "٣ أخطاء", "keep": [{"segment_id": 3, "reason": "أ"}, {"segment_id": 99},
+                                     {"segment_id": 4, "reason": "ب"}, {"segment_id": 3}],
+       "hook": {"type": "text_card", "segment_id": 4, "text": "الغلطة اللي بتضيّع درجاتك"},
+       "target_seconds": 300, "profile": "wat", "music_mood": "wat", "caption_style": "wat",
+       "emphasis_words": ["x"] * 20, "chip_words": ["a", "b", "c", "d", "e"], "why": "لأن"}
+
+
+def test_normalize_drops_bad_ids_forces_hook_and_clamps():
+    p = reels.normalize_reel_plan(RAW, U)
+    assert [k["segment_id"] for k in p["keep"]] == [4, 3]        # hook first, 99 + dup dropped
+    assert p["target_seconds"] == reels.MAX_LEN
+    assert p["profile"] == "talk" and p["music_mood"] == "neutral"
+    assert p["caption_style"] == "bold_yellow"
+    assert len(p["chip_words"]) == 4 and len(p["emphasis_words"]) == 12
+    assert p["hook"]["type"] == "text_card" and p["hook"]["text"]
+
+
+def test_normalize_returns_none_for_empty_keep():
+    assert reels.normalize_reel_plan({"keep": [{"segment_id": 999}]}, U) is None
+
+
+def test_unknown_hook_type_falls_back_to_spoken():
+    p = reels.normalize_reel_plan({**RAW, "hook": {"type": "interpretive_dance", "segment_id": 3}}, U)
+    assert p["hook"]["type"] == "spoken"
+
+
+def test_plan_reels_parses_the_gateway(monkeypatch):
+    payload = ('{"reels":[{"title":"ريل","keep":[{"segment_id":2,"reason":"x"}],'
+               '"hook":{"type":"spoken","segment_id":2},"target_seconds":30,'
+               '"profile":"educational","music_mood":"upbeat","caption_style":"bold_yellow",'
+               '"emphasis_words":[],"chip_words":[],"why":"قوي"}]}')
+    class _Res: text = payload
+    class _GW:
+        async def prompt(self, user, system=None, temperature=0.4): return _Res()
+    monkeypatch.setattr(reels, "get_llm_gateway", lambda: _GW())
+    out = asyncio.run(reels.plan_reels(U, "برومو لكورس", max_reels=2))
+    assert len(out) == 1 and out[0]["profile"] == "educational"
+    assert out[0]["keep"][0]["segment_id"] == 2
+
+
+def test_plan_reels_falls_back_deterministically_when_the_llm_dies(monkeypatch):
+    class _Boom:
+        async def prompt(self, *a, **k): raise RuntimeError("no key")
+    monkeypatch.setattr(reels, "get_llm_gateway", lambda: _Boom())
+    out = asyncio.run(reels.plan_reels(U, "", max_reels=2))
+    assert 1 <= len(out) <= 2                       # user still gets reels
+    assert all(r["hook"]["type"] == "spoken" for r in out)
+    assert all(r["keep"] for r in out)
