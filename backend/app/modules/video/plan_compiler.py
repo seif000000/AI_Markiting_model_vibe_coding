@@ -100,26 +100,26 @@ def _chips(chip_words: List[str], words: List[Dict]) -> List[Dict]:
 
 def compile_plan(plan: Dict, content_map: Dict, source_video: str, words: List[Dict],
                  base: Dict, out_dir: str) -> Dict:
-    """Cut the base to the plan, remap timings, and emit the existing timeline recipe.
-    Returns {cut_video, timeline, words}. Raises CompileError on an empty plan / ffmpeg
-    failure so the caller can fall back to the rule-based path."""
+    """Turn an approved Plan into a timeline whose VIDEO TRACK is the cut. Nothing is
+    encoded here — the renderer materialises the cut from the track, so every decision
+    stays editable. Returns {timeline, words}; raises CompileError on an empty plan."""
     ordered = ordered_segments(plan, content_map)
     if not ordered:
         raise CompileError("no kept segments")
     total = ordered[-1]["out_end"]
-    os.makedirs(out_dir, exist_ok=True)
-    cut_video = os.path.join(out_dir, f"director_cut_{uuid.uuid4().hex[:8]}.mp4")
-    _ffmpeg_cut_concat(ordered, source_video, cut_video)
+    reasons = {k["segment_id"]: str(k.get("reason", "")) for k in plan.get("keep", [])}
+    video = [{"src": source_video, "src_start": s["src_start"], "src_end": s["src_end"],
+              "reason": reasons.get(s["id"], "")} for s in ordered]
     rw = remap_words(words, ordered)
     phrases = group_into_phrases([WordTiming(w["word"], w["start"], w["end"]) for w in rw], 3)
     timeline = build_timeline(
-        source_video=cut_video, duration=total,
-        base={**base, "source_video": cut_video, "duration": total,
+        source_video=source_video, duration=total,
+        base={**base, "source_video": source_video, "duration": total,
               "caption_style": plan.get("caption_style", "modern_dark")},
         captions=[{"start": p["start"], "end": p["end"], "text": p["text"]} for p in phrases],
         graphics=_chips(plan.get("chip_words"), rw), sfx=[],
         music={"mood": plan.get("music_mood", "neutral"), "gain_db": -20.0, "enabled": True},
-        broll=[])
-    logger.info("compile_plan: %d seg → %.1fs cut, %d phrases, %d chips",
-                len(ordered), total, len(phrases), len(_chips(plan.get("chip_words"), rw)))
-    return {"cut_video": cut_video, "timeline": timeline, "words": rw}
+        broll=[], video=video)
+    logger.info("compile_plan: %d seg → %.1fs on the video track, %d phrases",
+                len(ordered), total, len(phrases))
+    return {"timeline": timeline, "words": rw}

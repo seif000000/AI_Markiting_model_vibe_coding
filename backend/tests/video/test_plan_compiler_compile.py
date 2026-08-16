@@ -11,7 +11,9 @@ WORDS = [{"word": "نتيجة", "start": 5.0, "end": 5.5}, {"word": "مقدمة"
 
 
 def test_compile_plan_wires_timeline(monkeypatch, tmp_path):
-    monkeypatch.setattr(pc, "_ffmpeg_cut_concat", lambda ordered, src, out: out)  # skip real ffmpeg
+    def _boom(*a, **k):
+        raise AssertionError("compile_plan must NOT invoke ffmpeg any more")
+    monkeypatch.setattr(pc, "_ffmpeg_cut_concat", _boom)  # never called: the cut is data now
     captured = {}
 
     def fake_build(**kw):
@@ -20,8 +22,13 @@ def test_compile_plan_wires_timeline(monkeypatch, tmp_path):
 
     monkeypatch.setattr(pc, "build_timeline", fake_build)
     res = pc.compile_plan(PLAN, CM, "src.mp4", WORDS, base={"quality": "fast"}, out_dir=str(tmp_path))
+    assert "cut_video" not in res
     assert res["timeline"]["base"]["caption_style"] == "modern_dark"
+    assert res["timeline"]["base"]["source_video"] == "src.mp4"   # ORIGINAL, never a cut file
     assert abs(captured["duration"] - 8.0) < 1e-6                 # 2 kept * 4s
+    # the video track carries the cut itself, hook-first
+    assert [(v["src"], v["src_start"], v["src_end"]) for v in captured["video"]] == \
+        [("src.mp4", 4.0, 8.0), ("src.mp4", 0.0, 4.0)]
     chips = [g for g in captured["graphics"] if g["gtype"] == "keyword"]
     assert chips and chips[0]["text"] == "نتيجة" and abs(chips[0]["start"] - 1.0) < 1e-6
     assert [w["word"] for w in res["words"]] == ["نتيجة", "مقدمة"]  # hook-first order

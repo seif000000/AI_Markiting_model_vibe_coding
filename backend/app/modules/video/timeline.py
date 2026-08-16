@@ -72,11 +72,12 @@ def _clamp(v: float, lo: float, hi: float) -> float:
 def build_timeline(
     *, source_video: str, duration: float, base: Dict,
     captions: List[Dict], graphics: List[Dict], sfx: List[Dict],
-    music: Optional[Dict], broll: List[Dict],
+    music: Optional[Dict], broll: List[Dict], video: Optional[List[Dict]] = None,
 ) -> Dict:
     """Assemble the timeline the auto-montage engine produced. Inputs are the same
     lists the render pipeline already builds — we just record them as the project."""
     tracks: List[Dict] = [
+        {"kind": "video", "clips": _norm_video(video or [], source_video)},
         {"kind": "caption", "clips": [
             {"start": _f(c.get("start")), "end": _f(c.get("end")),
              "text": str(c.get("text", ""))}
