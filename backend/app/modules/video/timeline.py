@@ -19,6 +19,8 @@ Shape (JSON, stored on the job as recipe["timeline"]):
                 "glitch_beats": [...], "shake_beats": [...], "blur_cuts": [...]}
       },
       "tracks": [
+        {"kind": "video",   "clips": [{"src","src_start","src_end","out_start","out_end",
+                                        "reason?"}]},
         {"kind": "caption", "clips": [{"start","end","text"}]},
         {"kind": "graphic", "clips": [{"start","end","gtype","text?","file?","path?",
                                         "palette?","x","y","width","scale","anim",
@@ -28,6 +30,13 @@ Shape (JSON, stored on the job as recipe["timeline"]):
         {"kind": "broll",   "clips": [{"start","end","path"}]}
       ]
     }
+
+The `video` track is the cut list: each clip maps a slice of the source file
+(`src_start`..`src_end`) onto a slice of the OUTPUT timeline (`out_start`..`out_end`).
+Output offsets are always recomputed from clip order by `_norm_video` — never trusted
+from input — so reordering/trimming clips is all it takes to re-cut. A timeline with no
+`video` track (legacy, pre-this-feature) still works: `video_clips()` synthesizes a
+single whole-file clip from `base.source_video` + `duration`.
 
 `gtype` ∈ keyword | sticker | lower_third | callout | arrow | circle | chip — tells the
 renderer how to (re)build the PNG when the editor changes its text/params.
@@ -41,8 +50,9 @@ from typing import Dict, List, Optional
 
 VERSION = 1
 
-_TRACK_KINDS = ("caption", "graphic", "sfx", "music", "broll")
+_TRACK_KINDS = ("video", "caption", "graphic", "sfx", "music", "broll")
 _GTYPES = ("keyword", "sticker", "lower_third", "callout", "arrow", "circle", "chip")
+_MIN_CLIP = 0.15
 
 
 def _f(v, default: float = 0.0) -> float:
@@ -96,11 +106,16 @@ def normalize(raw: Dict) -> Dict:
     base["quality"] = "fast" if str(base.get("quality")) == "fast" else "high"
     base["orientation"] = str(base.get("orientation", "auto")) or "auto"
     base["effects"] = [str(e) for e in (base.get("effects") or []) if str(e).strip()]
+
+    tracks_in = {t.get("kind"): (t.get("clips") or []) for t in (raw.get("tracks") or [])}
+    vids = _norm_video(tracks_in.get("video", []), str(base.get("source_video") or ""))
+    if vids:
+        dur = max(0.1, vids[-1]["out_end"])      # the cut IS the duration
+
     fx = dict(base.get("fx") or {})
     base["fx"] = _norm_fx(fx, dur)
 
-    tracks_in = {t.get("kind"): (t.get("clips") or []) for t in (raw.get("tracks") or [])}
-    out_tracks: List[Dict] = []
+    out_tracks: List[Dict] = [{"kind": "video", "clips": vids}]
     out_tracks.append({"kind": "caption", "clips": _norm_captions(tracks_in.get("caption", []), dur)})
     out_tracks.append({"kind": "graphic", "clips": _norm_graphics(tracks_in.get("graphic", []), dur)})
     out_tracks.append({"kind": "sfx", "clips": _norm_sfx(tracks_in.get("sfx", []), dur)})
@@ -118,6 +133,29 @@ def _norm_fx(fx: Dict, dur: float) -> Dict:
         b = _beats(k)
         if b:
             out[k] = b
+    return out
+
+
+def _norm_video(clips: List[Dict], default_src: str) -> List[Dict]:
+    """Video-track clips with output offsets RECOMPUTED from order. Input out_* is
+    ignored on purpose — order is the single source of truth for placement."""
+    out: List[Dict] = []
+    off = 0.0
+    for c in (clips or []):
+        src = str(c.get("src") or default_src or "").strip()
+        if not src:
+            continue
+        ss = max(0.0, _f(c.get("src_start")))
+        se = _f(c.get("src_end"), ss)
+        if se - ss < _MIN_CLIP:
+            continue
+        d = se - ss
+        clip = {"src": src, "src_start": round(ss, 3), "src_end": round(se, 3),
+                "out_start": round(off, 3), "out_end": round(off + d, 3)}
+        if c.get("reason"):
+            clip["reason"] = str(c["reason"])[:160]
+        out.append(clip)
+        off += d
     return out
 
 
@@ -210,3 +248,17 @@ def track(tl: Dict, kind: str) -> List[Dict]:
         if t.get("kind") == kind:
             return t.get("clips") or []
     return []
+
+
+def video_clips(tl: Dict) -> List[Dict]:
+    """The video track, or a synthetic whole-file clip for legacy timelines that
+    have none. Empty only when there is genuinely no source."""
+    clips = track(tl, "video")
+    if clips:
+        return clips
+    src = str((tl.get("base") or {}).get("source_video") or "")
+    dur = _f(tl.get("duration"), 0.0)
+    if not src or dur <= 0:
+        return []
+    return [{"src": src, "src_start": 0.0, "src_end": round(dur, 3),
+             "out_start": 0.0, "out_end": round(dur, 3)}]
