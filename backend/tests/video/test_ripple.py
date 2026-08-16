@@ -1,4 +1,6 @@
 # backend/tests/video/test_ripple.py
+import copy
+
 from app.modules.video import ripple as rp
 from app.modules.video import timeline as tl
 
@@ -68,3 +70,89 @@ def test_trimming_a_clip_shortens_and_shifts():
     after = rp.ripple(before, trimmed)
     assert after["duration"] == 25.0
     assert tl.track(after, "caption")[0]["start"] == 20.0   # 25.0 → 5s into the 20-30 piece
+
+
+# --- fix-round-1 regression tests: these all require a NON-contiguous / repeated /
+# spanning source layout, which THREE (contiguous 0-10-20-30) cannot exercise. ---
+
+# a non-contiguous track: piece A is src 0-5, piece B is src 20-25 (out 0-5, 5-10)
+NONCONTIG = [{"src_start": 0.0, "src_end": 5.0}, {"src_start": 20.0, "src_end": 25.0}]
+
+
+def test_boundary_caption_survives_on_noncontiguous_cut():
+    # C1: a caption starting exactly ON the internal cut (5.0) belongs to piece B
+    # (out 5-10), not piece A (out 0-5) — closed-interval tie-break used to hand it
+    # to the outgoing piece and lose it entirely when only B survives.
+    before = _tl(NONCONTIG, caps=[(5.0, 6.0, "onboundary")])
+    after = rp.ripple(before, [NONCONTIG[1]])           # keep only piece B
+    caps = tl.track(after, "caption")
+    assert [c["text"] for c in caps] == ["onboundary"]
+    assert caps[0]["start"] == 0.0
+    assert caps[0]["end"] == 1.0                          # length (1.0) preserved
+
+
+def test_boundary_caption_survives_reorder_too():
+    # same caption, track reordered [B, A] instead of trimmed to [B] alone —
+    # the brief's second failure mode ("start 10.0, end 10.0 — wrong piece,
+    # zero length"); correct is 0.0-1.0, same as the trim case.
+    before = _tl(NONCONTIG, caps=[(5.0, 6.0, "onboundary")])
+    after = rp.ripple(before, [NONCONTIG[1], NONCONTIG[0]])
+    caps = tl.track(after, "caption")
+    assert [c["text"] for c in caps] == ["onboundary"]
+    assert caps[0]["start"] == 0.0
+    assert caps[0]["end"] == 1.0
+
+
+# the same footage appears twice on the track — a replayed hook
+REPEATED = [{"src_start": 0.0, "src_end": 10.0}, {"src_start": 0.0, "src_end": 10.0}]
+
+
+def test_identity_holds_for_repeated_footage():
+    # C2: a source-range search can't tell the two copies of 0-10 apart and always
+    # resolves to the first one, so a caption living in the SECOND copy would jump
+    # 10s backwards on a completely unedited ripple. Index-identity must prevent it.
+    before = _tl(REPEATED, caps=[(5.0, 6.0, "first_copy"), (15.0, 16.0, "second_copy")])
+    after = rp.ripple(before, tl.track(before, "video"))
+    assert tl.track(after, "caption") == tl.track(before, "caption")
+
+
+def test_spanning_caption_reorder_preserves_length_not_stretched():
+    # I1: a caption 9.5-10.5 spans the cut between piece0 (0-10) and piece1
+    # (10-20). Reordered to [T0, T2, T1], piece1 no longer immediately follows
+    # piece0, so the caption must be clamped to what's left of piece0 (9.5-10.0),
+    # never stretched across the unrelated piece2 that now sits in between
+    # (the bug produced 9.5-20.5, an 11-second caption).
+    before = _tl(THREE, caps=[(9.5, 10.5, "span")])
+    after = rp.ripple(before, [THREE[0], THREE[2], THREE[1]])
+    caps = tl.track(after, "caption")
+    assert [c["text"] for c in caps] == ["span"]
+    assert caps[0]["start"] == 9.5
+    assert caps[0]["end"] == 10.0
+    assert caps[0]["end"] - caps[0]["start"] <= 1.0          # never longer than the original
+
+
+def _tl_with_fx(vclips, fx):
+    return tl.normalize({
+        "duration": 0.0, "base": {"source_video": SRC, "fx": fx},
+        "tracks": [{"kind": "video", "clips": list(vclips)}],
+    })
+
+
+def test_base_fx_beats_ripple_survive_and_drop():
+    # approved scope addition: base.fx beat times are OUTPUT times too, and must
+    # move with a cut like any other layer clip — one beat inside surviving
+    # footage (piece0) must move to its new time; one beat inside removed
+    # footage (piece1, the middle) must be dropped, not clamped onto whatever's left.
+    before = _tl_with_fx(THREE, {"progress_bar": True, "glitch_beats": [5.0, 15.0]})
+    after = rp.ripple(before, [THREE[0], THREE[2]])      # middle piece removed
+    assert after["base"]["fx"]["glitch_beats"] == [5.0]
+    assert after["base"]["fx"]["progress_bar"] is True
+
+
+def test_ripple_does_not_mutate_input_timeline():
+    # non-mutation, including base["fx"] — ripple must never hand back the same
+    # nested objects (or edit them in place) even though it deep-remaps them.
+    before = _tl_with_fx(THREE, {"progress_bar": True, "glitch_beats": [5.0, 15.0, 25.0]})
+    snapshot = copy.deepcopy(before)
+    _ = rp.ripple(before, [THREE[1], THREE[0], THREE[2]])
+    assert before == snapshot
