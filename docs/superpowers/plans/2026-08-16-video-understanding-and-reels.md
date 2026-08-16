@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- **NO `git add` and NO `git commit` during execution.** The founder asked for this explicitly on 2026-08-16. Every task ends at a green test run, not a commit. Batch committing happens only when the founder asks for it.
+- **Commit only on the feature branch `feat/video-understanding-reels`; NEVER push, NEVER touch `main`.** (Decided 2026-08-16: the founder first asked for no commits at all, then approved committing inside an isolated branch so the per-task review loop has real diffs to read.) One commit per task at the end of its green test run, message ending with the project's `Co-Authored-By` trailer. `git push` is forbidden without an explicit new request.
 - **Never break a render.** Every model/LLM/vision step is best-effort; on failure fall back and record it in `understanding["layers_ok"]`. The user always gets outputs.
 - **The LLM decides *what* and *why*; deterministic code owns timing math and pixels.** No LLM output reaches the renderer without a `normalize_*` pass.
 - **Understanding always runs on the ORIGINAL video. Every cut lives on the timeline, never in a file.**
