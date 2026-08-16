@@ -288,32 +288,55 @@ class VideoService:
         if regenerate:
             recipe["mode"] = "director_replan"
         else:
-            from app.modules.video import plan_compiler
-            cm = recipe.get("content_map")
-            source = recipe.get("source_video")
-            if not (cm and source and os.path.exists(source)):
-                raise BadRequestError("The Director plan's source video is no longer available.")
-            gfx_dir = os.path.join(settings.storage_dir, "director", str(job_id))
-            try:
-                compiled = plan_compiler.compile_plan(
-                    recipe["plan"], cm, source, recipe.get("words_data") or [],
-                    base={"quality": recipe.get("quality", "high"),
-                          "punch_in": recipe.get("punch_in", 1.5),
-                          "grade": bool(recipe.get("grade", True)),
-                          "effects": list(recipe.get("effects") or ["smart"]),
-                          "reframe": bool(recipe.get("reframe")),
-                          "orientation": recipe.get("orientation", "auto")},
-                    out_dir=gfx_dir)
-            except plan_compiler.CompileError as exc:
-                raise BadRequestError(f"Could not approve this plan: {exc}") from exc
-            recipe["timeline"] = compiled["timeline"]
-            recipe["mode"] = "timeline_render"
-            recipe["plan_approved"] = True
+            recipe = VideoService._compile_approved_plan(recipe, job_id)
         job.recipe = recipe
         job.status = "pending"
         job.stage = "Queued"
         job.progress = 5
         return job
+
+    @staticmethod
+    def _compile_approved_plan(recipe: dict, job_id: str) -> dict:
+        """Compile an approved Director plan into a timeline (data only — no encoding,
+        so this is cheap enough to run inline in the `approve-plan` request). Returns
+        the recipe to persist.
+
+        The router commits and only THEN schedules `run_job` in the background, so on a
+        CompileError (e.g. the LLM's plan references segment_ids that don't exist in the
+        content map — `ordered_segments` returns [] — a real failure mode, not
+        theoretical) we don't need to run the fallback montage inline here: we just point
+        the recipe back at the ORIGINAL rule-based `caption_upload` path, exactly like
+        the pre-refactor `_execute_director_render` did, and the background job produces
+        it. The render must never be lost to a bad plan — only a data-integrity problem
+        (the plan's own source video or content map is gone) is worth failing outright,
+        since there is nothing left to fall back to."""
+        from app.modules.video import plan_compiler
+
+        recipe = dict(recipe)
+        cm = recipe.get("content_map")
+        source = recipe.get("source_video")
+        if not (cm and source and os.path.exists(source)):
+            raise BadRequestError("The Director plan's source video is no longer available.")
+        gfx_dir = os.path.join(settings.storage_dir, "director", str(job_id))
+        try:
+            compiled = plan_compiler.compile_plan(
+                recipe["plan"], cm, source, recipe.get("words_data") or [],
+                base={"quality": recipe.get("quality", "high"),
+                      "punch_in": recipe.get("punch_in", 1.5),
+                      "grade": bool(recipe.get("grade", True)),
+                      "effects": list(recipe.get("effects") or ["smart"]),
+                      "reframe": bool(recipe.get("reframe")),
+                      "orientation": recipe.get("orientation", "auto")},
+                out_dir=gfx_dir)
+        except plan_compiler.CompileError as exc:
+            logger.warning(
+                "director plan failed to compile (%s); falling back to the rule-based montage", exc)
+            recipe.update(mode="caption_upload", director=False, plan_approved=False)
+            return recipe
+        recipe["timeline"] = compiled["timeline"]
+        recipe["mode"] = "timeline_render"
+        recipe["plan_approved"] = True
+        return recipe
 
     async def autodirect(self, workspace_id: str, job_id: str) -> dict:
         """Ask the AI Director (LLM) to auto-plan sticker overlays + effects for a
@@ -932,7 +955,13 @@ class VideoService:
         """The file the render passes should read. A timeline WITH a video track is
         materialised by cutting+concatenating its clips, cached under a hash of the
         track so a caption-only edit never re-cuts. Legacy timelines (no video track)
-        return their source untouched."""
+        return their source untouched.
+
+        Cuts to a `.part` sidecar and only `os.replace`s it onto the real cache path on
+        success (cleaning the `.part` up on failure) — otherwise a cut killed/OOM'd mid-
+        concat would leave a truncated `cut_<hash>.mp4` that `os.path.exists` would then
+        treat as a cache hit FOREVER, feeding a corrupt file to every later render of
+        this exact cut with no way to invalidate it."""
         import hashlib
         import json as _json
 
@@ -953,7 +982,18 @@ class VideoService:
         ordered = [{"id": i, "src_start": c["src_start"], "src_end": c["src_end"],
                     "out_start": c["out_start"], "out_end": c["out_end"]}
                    for i, c in enumerate(clips)]
-        return _ffmpeg_cut_concat(ordered, clips[0]["src"], out_path)
+        part_path = out_path + ".part"
+        try:
+            _ffmpeg_cut_concat(ordered, clips[0]["src"], part_path)
+        except Exception:
+            if os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
+            raise
+        os.replace(part_path, out_path)
+        return out_path
 
     @staticmethod
     async def _execute_timeline_render(session, repo: VideoJobRepository, job: VideoJob) -> None:
@@ -962,7 +1002,16 @@ class VideoService:
         every parameter comes from the timeline the human edited, so nothing is ever lost.
 
         Step 0 materialises the video track's cut list (if any) into a concrete file via
-        `_prepare_source`, cached by content hash so a caption-only edit never re-cuts."""
+        `_prepare_source`, cached by content hash so a caption-only edit never re-cuts.
+
+        A legacy timeline (no video track) that fails to resolve its source falls back
+        to `base.source_video` untouched — there's nothing to mismatch, it's the same
+        file either way. A timeline WITH an explicit video track that fails to cut does
+        NOT fall back to the untouched source (founder ruling, 2026-08-16): captions/
+        graphics on this timeline are timed in the CUT's output space, so rendering the
+        original would silently stack e.g. a 30s reel's captions onto the head of a
+        10-minute source — a broken video the user could actually publish. Failing the
+        job protects the user's work without shipping something wrong."""
         from app.modules.video import timeline as tl_lib
         from app.modules.video import overlays as ov_lib
         from app.modules.video import sfx as sfx_lib
@@ -972,10 +1021,17 @@ class VideoService:
         recipe = job.recipe or {}
         tl = tl_lib.normalize(recipe.get("timeline") or {})
         base = tl.get("base") or {}
+        has_video_track = bool(tl_lib.track(tl, "video"))
         cuts_dir = os.path.join(settings.storage_dir, "cuts")
         try:
             source = VideoService._prepare_source(tl, cuts_dir)
-        except Exception as exc:  # noqa: BLE001 — a failed cut must not lose the render
+        except Exception as exc:  # noqa: BLE001
+            if has_video_track:
+                logger.warning("cut failed for an explicit video track (%s); failing the render", exc)
+                raise BadRequestError(
+                    "معلش، إحنا بنواجه مشكلة إننا نقص الفيديو بتاعك دلوقتي. جرّب "
+                    "تاني بعد شوية، وإذا المشكلة استمرت كلّم الدعم."
+                ) from exc
             logger.warning("cut failed (%s); rendering the full source", exc)
             source = str(base.get("source_video") or "")
         if not source or not os.path.exists(source):

@@ -20,6 +20,7 @@ from app.core.logging import get_logger
 from app.domain.ports.media import WordTiming
 from app.modules.video.captioning import group_into_phrases
 from app.modules.video.timeline import build_timeline
+from app.providers.video.composer import _bind_ffmpeg, _pick_encoder
 
 logger = get_logger(__name__)
 
@@ -60,29 +61,50 @@ def remap_words(words: List[Dict], ordered: List[Dict]) -> List[Dict]:
 
 
 def _ffmpeg_cut_concat(ordered: List[Dict], source_video: str, out_path: str) -> str:
-    """Cut each kept segment then concat (demuxer) into out_path. Raises CompileError."""
+    """Cut each kept segment then concat (demuxer) into out_path. Raises CompileError.
+
+    Binds ffmpeg and picks the encoder exactly like every other ffmpeg caller in this
+    codebase (composer._bind_ffmpeg / _pick_encoder) — GPU (h264_nvenc) when available,
+    CPU (libx264) otherwise — so this cut works on GPU-less hosts too, not just the
+    dev machine. Temp per-segment parts + the concat list file are always cleaned up,
+    win or lose, so nothing accumulates in the shared cuts directory."""
+    _bind_ffmpeg()
     exe = os.environ.get("FFMPEG_BINARY", "ffmpeg")
+    codec, enc_params = _pick_encoder("high")
     d = os.path.dirname(os.path.abspath(out_path)) or "."
     os.makedirs(d, exist_ok=True)
     parts: List[str] = []
-    for i, seg in enumerate(ordered):
-        part = os.path.join(d, f"_part_{i}_{uuid.uuid4().hex[:6]}.mp4")
-        cmd = [exe, "-hide_banner", "-y", "-ss", f'{seg["src_start"]:.3f}',
-               "-to", f'{seg["src_end"]:.3f}', "-i", os.path.abspath(source_video),
-               "-c:v", "h264_nvenc", "-c:a", "aac", "-pix_fmt", "yuv420p",
-               "-movflags", "+faststart", part]
-        if subprocess.run(cmd, capture_output=True, text=True).returncode != 0:
-            raise CompileError(f"cut failed for segment {seg['id']}")
-        parts.append(part)
-    listfile = os.path.join(d, f"_cut_{uuid.uuid4().hex[:8]}.txt")
-    with open(listfile, "w", encoding="utf-8") as fh:
+    listfile = None
+    try:
+        for i, seg in enumerate(ordered):
+            part = os.path.join(d, f"_part_{i}_{uuid.uuid4().hex[:6]}.mp4")
+            cmd = [exe, "-hide_banner", "-y", "-ss", f'{seg["src_start"]:.3f}',
+                   "-to", f'{seg["src_end"]:.3f}', "-i", os.path.abspath(source_video),
+                   "-c:v", codec, *enc_params, "-c:a", "aac", "-pix_fmt", "yuv420p",
+                   "-movflags", "+faststart", part]
+            if subprocess.run(cmd, capture_output=True, text=True).returncode != 0:
+                raise CompileError(f"cut failed for segment {seg['id']}")
+            parts.append(part)
+        listfile = os.path.join(d, f"_cut_{uuid.uuid4().hex[:8]}.txt")
+        with open(listfile, "w", encoding="utf-8") as fh:
+            for p in parts:
+                fh.write(f"file '{os.path.abspath(p)}'\n")
+        cc = [exe, "-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", listfile,
+              "-c", "copy", "-movflags", "+faststart", os.path.abspath(out_path)]
+        if subprocess.run(cc, capture_output=True, text=True).returncode != 0:
+            raise CompileError("concat failed")
+        return out_path
+    finally:
         for p in parts:
-            fh.write(f"file '{os.path.abspath(p)}'\n")
-    cc = [exe, "-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", listfile,
-          "-c", "copy", "-movflags", "+faststart", os.path.abspath(out_path)]
-    if subprocess.run(cc, capture_output=True, text=True).returncode != 0:
-        raise CompileError("concat failed")
-    return out_path
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        if listfile:
+            try:
+                os.remove(listfile)
+            except OSError:
+                pass
 
 
 def _chips(chip_words: List[str], words: List[Dict]) -> List[Dict]:
