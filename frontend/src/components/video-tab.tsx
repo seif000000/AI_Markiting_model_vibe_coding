@@ -1,16 +1,17 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Clapperboard, Sparkles, Upload, Wand2 } from "lucide-react";
+import { ArrowRight, Check, Clapperboard, Upload, Wand2 } from "lucide-react";
 import {
-  api, ApiError, CAPTION_STYLES, VIDEO_EFFECTS, VIDEO_FORMATS, VOICES, mediaUrl,
-  type CaptionLine, type Project, type VideoJob, type Timeline,
+  api, ApiError, CAPTION_STYLES, VIDEO_FORMATS, VOICES, mediaUrl, sourceVideoUrl,
+  type CaptionLine, type Project, type VideoJob, type Timeline, type SourceOutput, type VideoSource,
 } from "@/lib/api";
 import { SfxTimeline, type SfxPlaced } from "@/components/sfx-timeline";
 import { OverlayEditor, type OverlayPlaced } from "@/components/overlay-editor";
 import { TimelineLayers } from "@/components/timeline-layers";
 import { TimelineEditor } from "@/components/timeline-editor";
 import { DirectorPlan } from "@/components/director-plan";
+import { VideoOutputs } from "@/components/video-outputs";
 
 const EMOJIS = ["🔥", "😂", "💡", "✅", "👏", "❤️", "🎯", "⚡", "🙌", "😮", "💪", "👀"];
 import { Button } from "@/components/ui/button";
@@ -20,6 +21,22 @@ import { Badge, EmptyState, Spinner } from "@/components/ui/misc";
 import { cn } from "@/lib/utils";
 
 type Mode = "script" | "upload";
+
+// The pipeline's own `stage` text is free-form and step-by-step (handy for logs, too
+// granular for a founder to read live) — map `progress` onto the friendlier 4-phase
+// ladder instead: listen → look → understand the story → plan the cut. The bands mirror
+// the backend's real phases (transcribe 0-20%, build_understanding/vision 20-70%, reel
+// planning 70-85%, full-montage assembly 85-100%).
+function sourceStageLabel(s: VideoSource): string {
+  if (s.status === "failed") return s.error || "معلش، حصلت مشكلة";
+  if (s.status === "ready") return "جاهز!";
+  if (s.status === "pending") return "في الانتظار…";
+  const p = s.progress;
+  if (p < 20) return "بيسمع الكلام";
+  if (p < 70) return "بيبص على الصورة";
+  if (p < 85) return "بيفهم القصة";
+  return "بيخطّط";
+}
 
 export function VideoTab({ project }: { project: Project }) {
   const [mode, setMode] = useState<Mode>("script");
@@ -32,22 +49,26 @@ export function VideoTab({ project }: { project: Project }) {
   const [script, setScript] = useState("");
   const [voice, setVoice] = useState("ar-EG-ShakirNeural");
   const [formats, setFormats] = useState<string[]>(["9:16"]);
-  // caption-my-video
+  // caption-my-video → now the video-SOURCE pipeline: upload once, the AI understands
+  // it, plans a full montage + several reels (render-free until picked), no more
+  // "auto-montage" toggle — that IS the pipeline now.
   const [file, setFile] = useState<File | null>(null);
-  const [effects, setEffects] = useState<string[]>([]);
   const [reframe, setReframe] = useState(false);
-  const [trimSilence, setTrimSilence] = useState(false);
-  // Auto-Montage = one-click "make it pro like the reference reel": the backend
-  // auto-applies silence-cut + punch-in zoom + bold captions + keyword pops + SFX +
-  // a music bed. `music` is a bed toggle that also works on its own.
-  const [autoMontage, setAutoMontage] = useState(true);
+  // Background-music bed (auto-ducked under the voice) — the one editing knob the new
+  // /sources endpoint still takes.
   const [music, setMusic] = useState(true);
-  // AI Director: plan a full creative cut from a one-line goal (auto-montage only).
-  const [director, setDirector] = useState(false);
+  // AI Director goal: a one-line creative brief that steers the montage + reel picks.
+  // Always visible now (no longer gated behind an "AI Director" checkbox).
   const [goal, setGoal] = useState("");
   const [orientation, setOrientation] = useState<"auto" | "none" | "cw" | "ccw" | "180">("auto");
   const [quality, setQuality] = useState<"high" | "fast">("high");
   const [lang, setLang] = useState("ar");
+  // The new video-SOURCE flow's own state: understand-once progress, its planned
+  // outputs, and which output (if any) is currently open in the timeline editor.
+  const [source, setSource] = useState<VideoSource | null>(null);
+  const [outputs, setOutputs] = useState<SourceOutput[] | null>(null);
+  const [openOutput, setOpenOutput] = useState<SourceOutput | null>(null);
+  const sourcePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   // Local object-URL preview of the picked file (so the user can fix orientation
   // and SEE it upright before committing to a render); revoked on change/unmount.
   const previewUrl = useMemo(() => (file ? URL.createObjectURL(file) : null), [file]);
@@ -82,6 +103,40 @@ export function VideoTab({ project }: { project: Project }) {
     return stop;
   }, [project.id]);
 
+  const stopSourcePoll = () => {
+    if (sourcePollRef.current) clearInterval(sourcePollRef.current);
+    sourcePollRef.current = null;
+  };
+  useEffect(() => stopSourcePoll, []);
+
+  // Poll the source until it's `ready`/`failed`, then fetch what the Director planned.
+  const pollSource = useCallback(
+    (sourceId: string) => {
+      stopSourcePoll();
+      sourcePollRef.current = setInterval(async () => {
+        try {
+          const updated = await api.getSource(project.id, sourceId);
+          setSource(updated);
+          if (updated.status === "ready" || updated.status === "failed") {
+            stopSourcePoll();
+            setBusy(false);
+            if (updated.status === "ready") {
+              try {
+                setOutputs(await api.listOutputs(project.id, sourceId));
+              } catch (err) {
+                setError(err instanceof ApiError ? err.message : "تعذّر تحميل نتايج المونتاج");
+              }
+            }
+          }
+        } catch {
+          stopSourcePoll();
+          setBusy(false);
+        }
+      }, 2000);
+    },
+    [project.id],
+  );
+
   const poll = useCallback(
     (jobId: string) => {
       stop();
@@ -108,9 +163,6 @@ export function VideoTab({ project }: { project: Project }) {
 
   function toggleFormat(f: string) {
     setFormats((cur) => (cur.includes(f) ? cur.filter((x) => x !== f) : [...cur, f]));
-  }
-  function toggleEffect(e: string) {
-    setEffects((cur) => (cur.includes(e) ? cur.filter((x) => x !== e) : [...cur, e]));
   }
 
   async function submitScript(e: React.FormEvent) {
@@ -141,25 +193,22 @@ export function VideoTab({ project }: { project: Project }) {
     if (!file) return;
     setError(null);
     setBusy(true);
+    setSource(null);
+    setOutputs(null);
+    setOpenOutput(null);
     try {
       const form = new FormData();
       form.append("file", file);
-      form.append("style", style);
-      form.append("words_per_phrase", "3");
+      form.append("goal", goal);
       form.append("language", lang);
-      form.append("effects", effects.join(","));
+      form.append("style", style);
       form.append("reframe", String(reframe));
-      form.append("trim_silence", String(trimSilence));
       form.append("orientation", orientation);
       form.append("quality", quality);
-      form.append("auto_montage", String(autoMontage));
-      form.append("director", String(autoMontage && director));
-      form.append("goal", goal);
-      // The music toggle only surfaces under Auto-Montage, so gate it on that.
-      form.append("music", String(autoMontage && music));
-      const created = await api.uploadVideoForCaptions(project.id, form);
-      setJob(created);
-      poll(created.id);
+      form.append("music", String(music));
+      const created = await api.createSource(project.id, form);
+      setSource(created);
+      pollSource(created.id);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Upload failed");
       setBusy(false);
@@ -271,6 +320,13 @@ export function VideoTab({ project }: { project: Project }) {
   // The persisted editable montage timeline (present on auto-montage + timeline-render
   // jobs). When set, we show the full NLE instead of the basic caption editor.
   const timeline = (job?.recipe as { timeline?: Timeline })?.timeline;
+  // The "script" tab always shows the job-based flow; the "upload" tab shows it only
+  // once a card from the outputs grid has been opened for editing/rendering.
+  const showJobFlow = mode === "script" || openOutput != null;
+  const jobReady = job?.status === "completed" && !!job.outputs && job.outputs.length > 0;
+  const jobPlanned = job?.status === "planned";
+  const showOutputsGrid = mode === "upload" && !openOutput && !!outputs && outputs.length > 0;
+  const sourceBusy = mode === "upload" && !openOutput && !!source && source.status !== "ready";
 
   return (
     <div className="grid gap-5 lg:grid-cols-[380px_1fr]">
@@ -279,12 +335,12 @@ export function VideoTab({ project }: { project: Project }) {
         <div className="mb-4 grid grid-cols-2 gap-1 rounded-lg bg-surface-2 p-1">
           {([
             { key: "script", label: "From script", icon: Wand2 },
-            { key: "upload", label: "Caption my video", icon: Upload },
+            { key: "upload", label: "Upload a video", icon: Upload },
           ] as const).map((m) => (
             <button
               key={m.key}
               type="button"
-              onClick={() => { setMode(m.key); setError(null); }}
+              onClick={() => { setMode(m.key); setError(null); setOpenOutput(null); }}
               className={cn(
                 "flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition-colors",
                 mode === m.key ? "bg-accent text-white" : "text-fg-muted hover:text-fg",
@@ -421,88 +477,49 @@ export function VideoTab({ project }: { project: Project }) {
                 </p>
               </div>
             )}
-            {/* ── Auto-Montage: the headline one-click "make it pro" option ── */}
-            <div
-              className={cn(
-                "rounded-xl border-2 p-3.5 transition-colors",
-                autoMontage ? "border-accent bg-accent-soft" : "border-border hover:border-fg-faint",
-              )}
-            >
+            {/* ── one upload → full montage + several reels, all planned automatically ── */}
+            <div className="rounded-xl border-2 border-accent bg-accent-soft p-3.5">
+              <span className="flex items-start gap-3 text-right">
+                <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-accent bg-accent text-white">
+                  <Wand2 className="h-4 w-4" />
+                </span>
+                <span className="space-y-0.5">
+                  <span className="block text-sm font-semibold text-fg">مونتاج ذكي أوتوماتيك</span>
+                  <span className="block text-[11px] leading-relaxed text-fg-muted">
+                    ارفع أي فيديو — المخرج الذكي بيسمعه ويبص عليه ويطلعلك مونتاج كامل (قص السكتات + زوم + كابشن
+                    + كلمات مفتاحية + مؤثرات) وكذا ريل قصير جاهزين تتفرج عليهم وتختار تنزّل مين، من غير رندر
+                    لحد ما تدوس.
+                  </span>
+                </span>
+              </span>
+              <input
+                type="text"
+                value={goal}
+                onChange={(e) => setGoal(e.target.value)}
+                placeholder="هدفك في سطر (اختياري): مثلاً «برومو لكورس الكيمياء للطلبة»"
+                className="mt-3 w-full rounded-lg border border-border bg-bg/40 p-2.5 text-right text-[12px] text-fg placeholder:text-fg-faint"
+              />
               <button
                 type="button"
-                onClick={() => setAutoMontage((v) => !v)}
-                className="flex w-full items-start gap-3 text-right"
+                onClick={() => setMusic((v) => !v)}
+                className="mt-2.5 flex w-full items-center gap-2.5 rounded-lg border border-border bg-bg/40 p-2.5 text-right"
               >
                 <span
                   className={cn(
-                    "mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border",
-                    autoMontage ? "border-accent bg-accent text-white" : "border-fg-faint",
+                    "flex h-5 w-5 shrink-0 items-center justify-center rounded border",
+                    music ? "border-accent bg-accent text-white" : "border-fg-faint",
                   )}
                 >
-                  {autoMontage ? <Check className="h-4 w-4" /> : <Wand2 className="h-4 w-4" />}
+                  {music && <Check className="h-3.5 w-3.5" />}
                 </span>
-                <span className="space-y-0.5">
-                  <span className="flex items-center gap-1.5 text-sm font-semibold text-fg">
-                    <Wand2 className="h-4 w-4 text-accent" /> مونتاج احترافي أوتوماتيك (Auto-Montage)
-                  </span>
-                  <span className="block text-[11px] leading-relaxed text-fg-muted">
-                    ارفع أي فيديو ويطلع جاهز زي الريلز المحترفة — قص السكتات + زوم على اللحظات المهمة +
-                    كابشن أصفر عريض + كلمات مفتاحية بتطلع بأنميشن + مؤثرات صوتية + موسيقى خلفية. كله لوحده،
-                    من غير أي تعديل يدوي.
-                  </span>
+                <span className="text-[12px] font-medium text-fg">
+                  🎵 موسيقى خلفية هادية (بتنخفض تلقائيًا وقت الكلام)
                 </span>
               </button>
-              {autoMontage && (
-                <>
-                <button
-                  type="button"
-                  onClick={() => setMusic((v) => !v)}
-                  className="mt-3 flex w-full items-center gap-2.5 rounded-lg border border-border bg-bg/40 p-2.5 text-right"
-                >
-                  <span
-                    className={cn(
-                      "flex h-5 w-5 shrink-0 items-center justify-center rounded border",
-                      music ? "border-accent bg-accent text-white" : "border-fg-faint",
-                    )}
-                  >
-                    {music && <Check className="h-3.5 w-3.5" />}
-                  </span>
-                  <span className="text-[12px] font-medium text-fg">
-                    🎵 موسيقى خلفية هادية (بتنخفض تلقائيًا وقت الكلام)
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDirector((v) => !v)}
-                  className="mt-3 flex w-full items-center gap-2.5 rounded-lg border border-border bg-bg/40 p-2.5 text-right"
-                >
-                  <span
-                    className={cn(
-                      "flex h-5 w-5 shrink-0 items-center justify-center rounded border",
-                      director ? "border-accent bg-accent text-white" : "border-fg-faint",
-                    )}
-                  >
-                    {director && <Check className="h-3.5 w-3.5" />}
-                  </span>
-                  <span className="text-[12px] font-medium text-fg">
-                    🎬 المخرج الذكي — يقصّ ويعمل ريل قصير من هدف بسطر واحد (يوريك الخطة قبل الرندر)
-                  </span>
-                </button>
-                {director && (
-                  <input
-                    type="text"
-                    value={goal}
-                    onChange={(e) => setGoal(e.target.value)}
-                    placeholder="هدفك في سطر: مثلاً «برومو لكورس الكيمياء للطلبة»"
-                    className="mt-2 w-full rounded-lg border border-border bg-bg/40 p-2.5 text-right text-[12px] text-fg placeholder:text-fg-faint"
-                  />
-                )}
-                </>
-              )}
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label>Caption style{autoMontage ? " (أوتوماتيك)" : ""}</Label>
+                <Label>Caption style</Label>
                 <Select options={CAPTION_STYLES} value={style} onChange={(e) => setStyle(e.target.value)} />
               </div>
               <div className="space-y-1.5">
@@ -541,49 +558,6 @@ export function VideoTab({ project }: { project: Project }) {
                 </span>
               </span>
             </button>
-            <button
-              type="button"
-              onClick={() => setTrimSilence((v) => !v)}
-              className={cn(
-                "flex w-full items-start gap-3 rounded-lg border p-3 text-left transition-colors",
-                trimSilence ? "border-accent bg-accent-soft" : "border-border hover:border-fg-faint",
-              )}
-            >
-              <span
-                className={cn(
-                  "mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded border",
-                  trimSilence ? "border-accent bg-accent text-white" : "border-fg-faint",
-                )}
-              >
-                {trimSilence && <Check className="h-3.5 w-3.5" />}
-              </span>
-              <span className="space-y-0.5">
-                <span className="block text-sm font-medium text-fg">قص الصمت الأوتوماتيك (Silence cut) ✂️</span>
-                <span className="block text-[11px] leading-relaxed text-fg-muted">
-                  يشيل السكتات والفراغات الطويلة تلقائيًا فيبقى الإيقاع أسرع وأكثر احترافية — الكابشن يتظبط لوحده على التوقيت الجديد.
-                </span>
-              </span>
-            </button>
-            <div className="space-y-1.5">
-              <Label>Effects</Label>
-              <div className="flex flex-wrap gap-2">
-                {VIDEO_EFFECTS.map((fx) => (
-                  <button
-                    type="button"
-                    key={fx.value}
-                    onClick={() => toggleEffect(fx.value)}
-                    className={cn(
-                      "rounded-md border px-2.5 py-1 text-xs transition-colors",
-                      effects.includes(fx.value)
-                        ? "border-accent bg-accent-soft text-accent"
-                        : "border-border text-fg-muted hover:text-fg",
-                    )}
-                  >
-                    <Sparkles className="mr-1 inline h-3 w-3" />{fx.label}
-                  </button>
-                ))}
-              </div>
-            </div>
             <div className="space-y-1.5">
               <Label>جودة التصدير (Quality)</Label>
               <div className="flex gap-2">
@@ -608,29 +582,27 @@ export function VideoTab({ project }: { project: Project }) {
                 ))}
               </div>
             </div>
-            <Button type="submit" className="w-full" loading={rendering} disabled={!file}>
-              <Upload className="h-4 w-4" /> Caption my video
+            <Button type="submit" className="w-full" loading={busy} disabled={!file}>
+              <Upload className="h-4 w-4" /> ارفع الفيديو
             </Button>
             {error && <p className="rounded-md bg-bad/10 px-3 py-2 text-xs text-bad">{error}</p>}
             <p className="text-[11px] leading-relaxed text-fg-faint">
-              Pipeline: your video → Whisper transcribes its own audio → animated captions + effects burned on, keeping
-              the original voice. 100% free & local. Arabic captions are auto-shaped RTL.
+              Pipeline: بيسمع الكلام (Whisper) → بيبص على الصورة (AI vision) → بيفهم القصة ويخطط المونتاج +
+              الريلز. كله مرة واحدة، من غير رندر لحد ما تختار مين تنزّل. 100% مجاني ومحلي.
             </p>
           </form>
         )}
       </Card>
 
       <div>
-        {rendering && (
+        {mode === "script" && rendering && (
           <Card className="mb-4 p-5">
             <div className="mb-3 flex items-center gap-3">
               <Spinner className="h-5 w-5 text-accent" />
               <div className="flex-1">
                 <p className="text-sm font-medium">{job?.stage || "Working…"}</p>
                 <p className="text-xs text-fg-muted">
-                  {mode === "script"
-                    ? `Script → voiceover → captions → ${formats.join(", ")}`
-                    : "Your video → transcribe → captions + effects"}
+                  {`Script → voiceover → captions → ${formats.join(", ")}`}
                 </p>
               </div>
               <span className="text-sm font-semibold tabular-nums text-accent">
@@ -646,7 +618,38 @@ export function VideoTab({ project }: { project: Project }) {
           </Card>
         )}
 
-        {job?.status === "awaiting_plan_approval" && (
+        {mode === "upload" && !openOutput && source && source.status !== "ready" && (
+          <Card className="mb-4 p-5">
+            <div className="mb-3 flex items-center gap-3">
+              <Spinner className="h-5 w-5 text-accent" />
+              <div className="flex-1">
+                <p className="text-sm font-medium">{sourceStageLabel(source)}</p>
+                <p className="text-xs text-fg-muted">بيفهم الفيديو مرة واحدة ويخطط المونتاج الكامل + الريلز</p>
+              </div>
+              <span className="text-sm font-semibold tabular-nums text-accent">{Math.round(source.progress)}%</span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-surface-2">
+              <div
+                className="h-full rounded-full bg-accent transition-all duration-500 ease-out"
+                style={{ width: `${Math.max(4, Math.round(source.progress))}%` }}
+              />
+            </div>
+            {source.status === "failed" && (
+              <p className="mt-3 rounded-md bg-bad/10 px-3 py-2 text-sm text-bad">{source.error}</p>
+            )}
+          </Card>
+        )}
+
+        {showOutputsGrid && (
+          <VideoOutputs
+            projectId={project.id}
+            source={source!}
+            outputs={outputs!}
+            onOpen={(o) => { setOpenOutput(o); setJob(o); }}
+          />
+        )}
+
+        {showJobFlow && job?.status === "awaiting_plan_approval" && (
           <DirectorPlan
             projectId={project.id}
             job={job}
@@ -656,12 +659,21 @@ export function VideoTab({ project }: { project: Project }) {
             }}
           />
         )}
-        {job?.status === "failed" && (
+        {showJobFlow && job?.status === "failed" && (
           <p className="mb-4 rounded-md bg-bad/10 px-3 py-2 text-sm text-bad">Render failed: {job.error}</p>
         )}
 
-        {job?.status === "completed" && job.outputs && job.outputs.length > 0 ? (
+        {showJobFlow && job && (jobReady || jobPlanned) ? (
           <div className="space-y-4 animate-in">
+            {openOutput && (
+              <button
+                type="button"
+                onClick={() => setOpenOutput(null)}
+                className="flex items-center gap-1.5 text-xs text-fg-muted hover:text-accent"
+              >
+                <ArrowRight className="h-3.5 w-3.5" /> ارجع لكل المخرجات
+              </button>
+            )}
             {job.voiceover_text && (
               <Card className="p-4">
                 <p className="mb-1 text-xs font-medium text-fg-muted">Transcript</p>
@@ -670,19 +682,27 @@ export function VideoTab({ project }: { project: Project }) {
             )}
 
             {/* ── Full timeline NLE: the human editor tweaks every element the engine
-                placed, previews live, and exports a lossless re-render. ── */}
-            {timeline && job.outputs[0] && (
+                placed, previews live (render-free when the job hasn't rendered yet —
+                the editor seek-jumps the ORIGINAL source across the video track), and
+                exports a lossless re-render. ── */}
+            {timeline && (jobReady || jobPlanned) && (
               <Card className="p-4">
                 <div className="mb-3 flex items-center justify-between">
                   <p className="text-sm font-semibold text-fg">🎬 محرر المونتاج — عدّل أي حاجة بإيدك</p>
-                  <a href={mediaUrl(job.outputs[0].url)} download className="text-xs text-fg-muted hover:text-accent">
-                    تحميل النسخة الحالية
-                  </a>
+                  {jobReady && job.outputs?.[0] && (
+                    <a href={mediaUrl(job.outputs[0].url)} download className="text-xs text-fg-muted hover:text-accent">
+                      تحميل النسخة الحالية
+                    </a>
+                  )}
                 </div>
                 <TimelineEditor
                   key={job.id}
                   projectId={project.id}
-                  videoUrl={`${mediaUrl(job.outputs[0].url)}?cb=${cacheBust}`}
+                  videoUrl={
+                    jobReady && job.outputs?.[0]
+                      ? `${mediaUrl(job.outputs[0].url)}?cb=${cacheBust}`
+                      : sourceVideoUrl(timeline.base.source_video || "")
+                  }
                   timeline={timeline}
                   onRender={renderTimeline}
                   rendering={rendering}
@@ -693,7 +713,7 @@ export function VideoTab({ project }: { project: Project }) {
             {!timeline && (
             <>
             <div className="grid gap-4 sm:grid-cols-2">
-              {job.outputs.map((o) => (
+              {(job.outputs ?? []).map((o) => (
                 <Card key={o.format} className="overflow-hidden">
                   <div className="flex items-center justify-between border-b border-border px-4 py-2">
                     <Badge tone="accent">{o.format}</Badge>
@@ -790,7 +810,7 @@ export function VideoTab({ project }: { project: Project }) {
                 />
 
                 <div className="my-4 border-t border-border" />
-                {job.outputs[0]?.url && (
+                {job.outputs?.[0]?.url && (
                   <OverlayEditor
                     projectId={project.id}
                     videoUrl={job.outputs[0].url}
@@ -806,7 +826,7 @@ export function VideoTab({ project }: { project: Project }) {
             )}
           </div>
         ) : (
-          !rendering && (
+          !rendering && !sourceBusy && !showOutputsGrid && (
             <EmptyState
               icon={<Clapperboard className="h-8 w-8" />}
               title="No video yet"
