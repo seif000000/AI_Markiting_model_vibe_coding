@@ -102,6 +102,13 @@ _STORY_SYSTEM = (
 )
 
 
+def _empty_story() -> Dict:
+    """The `story` layer's schema-complete empty shape — every downstream `for x in
+    story[key]` stays safe even when the layer produced nothing (I1 fix)."""
+    return {"topics": [], "claims": [], "questions": [], "ctas": [], "chapters": [],
+            "hook_candidates": []}
+
+
 def _story_context(
     segments: List[Dict], frames: List[Dict], scenes: List[float],
     emotions: List[Dict], language: str,
@@ -125,10 +132,15 @@ async def _story(
 ) -> Dict:
     """One LLM call over transcript segments + frame captions + scene/emotion markers
     → the `story` layer (spec §6.4). Raises on any failure (no key, timeout, junk
-    reply parsing to a non-dict) — the caller's try/except records `layers_ok.story`
-    and falls back to `{}`; this function does not swallow its own errors."""
+    reply parsing to a non-dict) — the caller's try/except records `layers_ok.story`;
+    this function does not swallow its own errors.
+
+    A silent/music-only clip (no transcript) is not a *failure* of this layer — it
+    genuinely has nothing to analyse — so it returns the full six-key EMPTY shape
+    rather than `{}`. `layers_ok.story` stays `True` and every downstream `for x in
+    story["hook_candidates"]`-style read stays safe instead of KeyError-ing."""
     if not segments:
-        return {}
+        return _empty_story()
     user = _story_context(segments, frames, scenes, emotions, language)
     res = await asyncio.wait_for(
         get_llm_gateway().prompt(user, system=_STORY_SYSTEM, temperature=0.3),
@@ -208,13 +220,21 @@ async def build_understanding(
     # ── speech: sentence/pause-split segments over the already-transcribed words ──
     await _tick(on_progress, "بيسمع الكلام", 10)
     try:
+        coerced_words = [
+            {"word": str(w.get("word", "")), "start": float(w.get("start", 0.0)),
+             "end": float(w.get("end", 0.0))}
+            for w in words
+        ]
+    except Exception as exc:  # noqa: BLE001 — malformed word dict; keep going with none
+        logger.info("understanding: word coercion failed (%s)", exc)
+        coerced_words = []
+    try:
+        # Only segment_words() can realistically fail here (it's the one non-trivial
+        # step); the caller-supplied words themselves are already coerced above, so a
+        # segmentation failure doesn't have to throw away valid input too (m2 fix).
         segs = segment_words(words)
         speech = {
-            "words": [
-                {"word": str(w.get("word", "")), "start": float(w.get("start", 0.0)),
-                 "end": float(w.get("end", 0.0))}
-                for w in words
-            ],
+            "words": coerced_words,
             "segments": [
                 {"id": i, "start": round(float(s["start"]), 3),
                  "end": round(float(s["end"]), 3), "text": s["text"]}
@@ -224,7 +244,7 @@ async def build_understanding(
         layers_ok["speech"] = True
     except Exception as exc:  # noqa: BLE001
         logger.info("understanding: speech layer failed (%s)", exc)
-        speech = {"words": [], "segments": []}
+        speech = {"words": coerced_words, "segments": []}
 
     # ── audio: emphasis beats + silence gaps ──────────────────────────────────
     await _tick(on_progress, "بيحس بإيقاع الصوت", 25)
@@ -260,24 +280,33 @@ async def build_understanding(
         visual = {"scenes": [], "person_present": False, "emotions": [], "frames": []}
 
     # ── frames: Task 5's VisionCaptioner over keyframe_times() (best-effort) ──
-    # GPU budget: 8 GB, sequential — unload() ALWAYS runs, even on a raised caption.
+    # GPU budget: 8 GB, sequential — unload() ALWAYS runs whenever a captioner was
+    # obtained, even if selecting it, sampling, or captioning itself raised. Nothing
+    # here — including get_captioner() — sits outside the try: a future adapter
+    # registry that raises while SELECTING a captioner (bad VISION_CAPTIONER value,
+    # a torch import blowing up) must not lose the artifact's already-good layers.
     await _tick(on_progress, "بيتفرج على أهم اللقطات", 70)
-    captioner = get_captioner()
-    if captioner is not None:
-        try:
+    visual["frames"] = []
+    captioner = None
+    try:
+        captioner = get_captioner()
+        if captioner is not None:
             times = keyframe_times(scenes, highlights, duration)
-            visual["frames"] = list(captioner.caption_frames(source_path, times)) if times else []
-            layers_ok["frames"] = True
-        except Exception as exc:  # noqa: BLE001
-            logger.info("understanding: frames layer failed (%s)", exc)
-            visual["frames"] = []
-        finally:
+            if times:
+                visual["frames"] = list(captioner.caption_frames(source_path, times))
+                layers_ok["frames"] = True
+            # times == [] (e.g. duration <= 0): nothing was actually sampled, so the
+            # flag stays False — a bare "ran" claim with zero frames is the same
+            # contract-lie class as I1, just without the crash (m1 fix).
+    except Exception as exc:  # noqa: BLE001
+        logger.info("understanding: frames layer failed (%s)", exc)
+        visual["frames"] = []
+    finally:
+        if captioner is not None:
             try:
                 captioner.unload()
             except Exception as exc:  # noqa: BLE001
                 logger.info("understanding: captioner unload failed (%s)", exc)
-    else:
-        visual["frames"] = []
 
     # ── story: one LLM call over everything gathered so far ───────────────────
     await _tick(on_progress, "بيفهم القصة", 90)
