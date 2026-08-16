@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -556,6 +556,10 @@ class VideoService:
             source_path, duration, words_data, language=language, audio_path=audio_path,
             on_progress=_tick,
         )
+        # Keep the params submit_source stashed (m1): build_understanding's return has
+        # no `params` key of its own, so without this a retry that re-reads
+        # `source.understanding.get("params")` would silently fall back to defaults.
+        understanding["params"] = params
         source.understanding = understanding
         await session.commit()
 
@@ -594,8 +598,13 @@ class VideoService:
         )]
 
         # 6) one timeline per reel plan, compiled via the SAME plan_compiler the AI
-        # Director uses (Task 4) — a bad plan only drops that ONE reel (CompileError),
-        # it never costs the user the full montage or the other reels.
+        # Director uses (Task 4) — a bad plan only drops that ONE reel, it never costs
+        # the user the full montage or the other reels. Catches ANY exception (I2), not
+        # just CompileError: compile_plan/_chips/build_timeline can raise other things
+        # on a sufficiently malformed plan (e.g. a KeyError/TypeError deep in _chips),
+        # and letting one of those escape to run_source's outer handler would fail the
+        # WHOLE source — discarding the full montage that already rendered successfully
+        # — instead of just dropping the one bad reel.
         if reel_plans:
             await VideoService._source_progress(session, source, "بنقص الريلز", 92)
             content_map = {"duration": duration, "language": language,
@@ -606,7 +615,7 @@ class VideoService:
                 try:
                     compiled = plan_compiler.compile_plan(
                         plan, content_map, source_path, words, base=dict(base_params), out_dir=gfx_dir)
-                except plan_compiler.CompileError as exc:
+                except Exception as exc:  # noqa: BLE001 — isolate this ONE reel's failure
                     logger.warning("source %s: reel %d failed to compile (%s)", source.id, i, exc)
                     continue
                 new_jobs.append(VideoJob(
@@ -659,35 +668,236 @@ class VideoService:
             clips = [{"src": source_path, "src_start": 0.0, "src_end": round(duration, 3)}]
         return clips
 
+    # ---- remap SOURCE-time timings onto the CUT (output) timeline ------------
+    # `_keep_clips_from_silences` builds the video track in SOURCE time (the clips'
+    # own `src_start`/`src_end`); everything ELSE the full montage places — captions,
+    # keyword pops, semantic/emotion emoji, SFX, motion-FX beats — is planned against
+    # the ORIGINAL words/beats/scenes, which are also in source time. At render time
+    # `_prepare_source` concatenates the kept clips into a shorter file, so anything
+    # still carrying a source-time stamp fires at the WRONG moment (or after the cut
+    # video has already ended). These helpers are the fix: mirrors of
+    # `plan_compiler.remap_words`'s containment/shift rule, generalised to spans,
+    # single points, and the clip list itself.
+    @staticmethod
+    def _offset_clips(clips: List[dict]) -> List[dict]:
+        """Video-track clips (`src`/`src_start`/`src_end`) with OUTPUT offsets
+        computed by accumulating clip order — the exact rule `timeline._norm_video`
+        applies at render time, computed here up front so timings can be remapped
+        onto the cut BEFORE `build_timeline` runs."""
+        out: List[dict] = []
+        off = 0.0
+        for c in clips:
+            d = float(c["src_end"]) - float(c["src_start"])
+            out.append({**c, "out_start": round(off, 3), "out_end": round(off + d, 3)})
+            off += d
+        return out
+
+    @staticmethod
+    def _remap_span(start: float, end: float, offset_clips: List[dict]):
+        """Map a [start, end] SOURCE-time span onto the cut via the one clip that
+        fully contains it — same containment rule as `plan_compiler.remap_words`. A
+        span straddling a cut boundary (i.e. partly inside a removed silence) is
+        dropped rather than guessed at. Returns (out_start, out_end) or None."""
+        for c in offset_clips:
+            if start >= c["src_start"] - 1e-6 and end <= c["src_end"] + 1e-6:
+                shift = c["out_start"] - c["src_start"]
+                return round(start + shift, 3), round(end + shift, 3)
+        return None
+
+    @staticmethod
+    def _remap_times(times: List[float], offset_clips: List[dict]) -> List[float]:
+        """Point-in-time remap (motion-FX beats: glitch/shake/blur-on-cut). Times
+        that landed inside a removed silence are dropped."""
+        out: List[float] = []
+        for t in times:
+            mapped = VideoService._remap_span(float(t), float(t), offset_clips)
+            if mapped is not None:
+                out.append(mapped[0])
+        return out
+
+    @staticmethod
+    def _remap_spans_dicts(items: List[dict], offset_clips: List[dict]) -> List[dict]:
+        """Remap a list of {..., start, end} cues (graphics/keyword pops/stickers)."""
+        out: List[dict] = []
+        for it in items:
+            mapped = VideoService._remap_span(float(it["start"]), float(it["end"]), offset_clips)
+            if mapped is None:
+                continue
+            out.append({**it, "start": mapped[0], "end": mapped[1]})
+        return out
+
+    @staticmethod
+    def _remap_points_dicts(items: List[dict], offset_clips: List[dict]) -> List[dict]:
+        """Remap a list of {..., start} point cues (SFX)."""
+        out: List[dict] = []
+        for it in items:
+            t = float(it["start"])
+            mapped = VideoService._remap_span(t, t, offset_clips)
+            if mapped is None:
+                continue
+            out.append({**it, "start": mapped[0]})
+        return out
+
+    @staticmethod
+    def _plan_full_montage(understanding: dict, offset_clips: List[dict]) -> dict:
+        """The rule-based auto-montage engine (analysis → planner → semantics →
+        vision highlights), driven ENTIRELY from the cached understanding artifact —
+        no audio/video re-decoding, no model, no network — mirroring the auto-montage
+        block `_execute_caption_upload` runs (its keyword pops, semantic + emotion
+        emoji, SFX, music bed, and motion FX), so the Task-10 pipeline produces the
+        SAME quality of "full montage" the existing upload flow already ships instead
+        of a regression to a bare captioned video (I1).
+
+        Every cue this returns is in SOURCE time until the very end, where it is
+        remapped onto the CUT timeline via `offset_clips` (C1) — a cue that lands
+        inside a removed silence is dropped, exactly like a caption word would be.
+
+        Left out on purpose — the two elements that genuinely need I/O this task's
+        tests must never touch:
+          - LLM param refinement (`director.refine_params`) — a network call to the
+            LLM gateway; the deterministic `analysis.classify` profile is used as-is.
+          - b-roll cutaways (`_fetch_broll`/`_plan_broll`) — a Pexels network fetch.
+        Everything else — keyword pops, semantic + emotion emoji stickers, SFX, the
+        music bed, and motion FX (progress bar / glitch / shake / blur-on-cut) — is
+        reconstructed here from data the understanding artifact already carries."""
+        from app.modules.video import analysis as analysis_lib
+        from app.modules.video import planner as planner_lib
+        from app.modules.video import semantics as sem_lib
+        from app.modules.video import vision as vision_lib
+
+        empty = {"effects": [], "caption_style": None, "music": None,
+                 "graphics": [], "sfx": [], "fx": {}}
+        words = (understanding.get("speech") or {}).get("words") or []
+        duration = float(understanding.get("duration") or 0.0)
+        if not words or duration <= 0 or not offset_clips:
+            return empty
+
+        beats = [float(b) for b in ((understanding.get("audio") or {}).get("emphasis_beats") or [])]
+        scenes = [float(s) for s in ((understanding.get("visual") or {}).get("scenes") or [])]
+        emotions = list((understanding.get("visual") or {}).get("emotions") or [])
+
+        # audio_path=None: no re-decode of the source's loudness envelope — classify()
+        # degrades that ONE signal to zeros and still returns a real profile from the
+        # lexical/pause/beat signals, which the understanding artifact already carries.
+        analysis = analysis_lib.classify(words, duration, audio_path=None, beats=beats)
+        profile, params = analysis["profile"], analysis["params"]
+
+        sem_cues = sem_lib.match_cues(
+            words, min_spacing=float(params.get("semantic_min_spacing", 2.2)),
+            max_cues=int(params.get("semantic_max", 8)))
+        plan = planner_lib.plan_montage(words, duration, params=params, semantic_cues=sem_cues, beats=beats)
+        highlights = vision_lib.detect_highlights(words, duration, emphasis_beats=beats, scenes=scenes)
+
+        fx: Dict = {"progress_bar": True, "progress_color": "0xFACC15"}
+        if scenes:
+            blur = VideoService._remap_times(scenes[:12], offset_clips)
+            if blur:
+                fx["blur_cuts"] = blur
+        if profile in ("hype", "promo") and highlights:
+            tops = [float(h["t"]) for h in sorted(highlights, key=lambda d: -d["score"])[:2]]
+            glitch = VideoService._remap_times(tops[:1], offset_clips)
+            shake = VideoService._remap_times(tops[:2], offset_clips)
+            if glitch:
+                fx["glitch_beats"] = glitch
+            if shake:
+                fx["shake_beats"] = shake
+
+        # keyword pops + semantic stickers (planner.py) — descriptors only (gtype/
+        # text/file/palette), the same shape plan_compiler._chips emits for a reel;
+        # the actual PNG is (re)built at RENDER time by `_resolve_graphic`, never here.
+        raw_graphics: List[dict] = []
+        for k in plan.get("keywords", []):
+            raw_graphics.append({
+                "gtype": "keyword", "text": k["text"], "palette": k.get("palette", "yellow"),
+                "start": float(k["start"]), "end": float(k["end"]),
+                "x": k.get("x", 0.5), "y": k.get("y", 0.30), "width": 0.4,
+                "scale": 1.0, "anim": k.get("anim", "pop"),
+            })
+        for s in plan.get("stickers", []):
+            raw_graphics.append({
+                "gtype": "sticker", "file": s.get("file", ""),
+                "start": float(s["start"]), "end": float(s["end"]),
+                "x": s.get("x", 0.8), "y": s.get("y", 0.4), "width": s.get("width", 0.16),
+                "scale": s.get("scale", 1.0), "anim": s.get("anim", "pop"),
+            })
+        # emotion-matched emoji reactions — straight from the cached
+        # understanding.visual.emotions (Task 6 already probed the speaker's face at
+        # the clip's highlight moments; each entry already carries its emoji id).
+        for e in emotions:
+            emoji = e.get("emoji")
+            if not emoji:
+                continue
+            t = float(e.get("t", 0.0))
+            raw_graphics.append({
+                "gtype": "sticker", "file": emoji, "start": max(0.0, t - 0.1), "end": t + 1.4,
+                "x": 0.80, "y": 0.22, "width": 0.15, "scale": 1.0, "anim": "pop",
+            })
+
+        raw_sfx = [{"file": c.get("file", ""), "start": float(c.get("start", 0.0)),
+                    "volume": float(c.get("volume", 1.0))} for c in plan.get("sfx", [])]
+
+        graphics = VideoService._remap_spans_dicts(raw_graphics, offset_clips)
+        sfx = VideoService._remap_points_dicts(raw_sfx, offset_clips)
+
+        music = None
+        if params.get("music_enabled", True):
+            music = {"mood": params.get("music_mood", "calm"),
+                     "gain_db": float(params.get("music_gain_db", -22.0)), "enabled": True}
+
+        return {"effects": plan.get("effects", []), "caption_style": params.get("caption_style"),
+                "music": music, "graphics": graphics, "sfx": sfx, "fx": fx}
+
     @staticmethod
     def _build_full_timeline(understanding: dict, source_path: str, base_params: dict) -> dict:
         """The full-montage timeline straight from the cached understanding artifact:
-        a video track with the silence gaps cut out (see `_keep_clips_from_silences`)
-        and captions grouped from the transcript. No re-analysis, no ffmpeg — pure
-        data, exactly like `plan_compiler.compile_plan` builds a reel's timeline."""
+        a video track with the silence gaps cut out (`_keep_clips_from_silences`),
+        captions grouped from the transcript, and the rule-based montage engine's
+        cues (`_plan_full_montage`) — every one of them remapped onto the CUT's
+        output time (C1), never the source's. `duration` is the SUM of the kept
+        clips' lengths, not the source's — the cut is genuinely shorter."""
+        from app.modules.video import plan_compiler
         from app.modules.video import timeline as tl_lib
         from app.modules.video.captioning import group_into_phrases
 
-        duration = float(understanding.get("duration") or 0.0)
+        src_duration = float(understanding.get("duration") or 0.0)
         words = (understanding.get("speech") or {}).get("words") or []
         silences = (understanding.get("audio") or {}).get("silences") or []
-        video_clips = VideoService._keep_clips_from_silences(source_path, duration, silences)
+        raw_clips = VideoService._keep_clips_from_silences(source_path, src_duration, silences)
+        offset_clips = VideoService._offset_clips(raw_clips)
+        out_duration = offset_clips[-1]["out_end"] if offset_clips else 0.0
 
+        # words → captions, remapped onto the cut BEFORE grouping into phrases (C1):
+        # plan_compiler.remap_words already does exactly this containment+shift, so
+        # it's reused rather than re-implemented.
+        remapped_words = plan_compiler.remap_words(words, offset_clips) if words and offset_clips else []
         captions: List[dict] = []
-        if words:
-            wt = [WordTiming(str(w.get("word", "")), float(w.get("start", 0.0)), float(w.get("end", 0.0)))
-                  for w in words]
+        if remapped_words:
+            wt = [WordTiming(str(w["word"]), float(w["start"]), float(w["end"])) for w in remapped_words]
             phrases = group_into_phrases(wt, 3)
             captions = [{"start": p["start"], "end": p["end"], "text": p["text"]} for p in phrases]
         else:
+            # No word-level timings survived the cut — fall back to segment-level
+            # captions, each individually remapped (a segment spanning a cut boundary
+            # is dropped, same rule as everything else).
             for seg in (understanding.get("speech") or {}).get("segments") or []:
-                captions.append({"start": seg["start"], "end": seg["end"], "text": seg["text"]})
+                mapped = VideoService._remap_span(float(seg["start"]), float(seg["end"]), offset_clips)
+                if mapped:
+                    captions.append({"start": mapped[0], "end": mapped[1], "text": seg["text"]})
 
-        base = {**base_params, "source_video": source_path, "duration": duration,
-                "caption_style": "bold_yellow"}
+        montage = VideoService._plan_full_montage(understanding, offset_clips)
+
+        effects = list(base_params.get("effects") or [])
+        for e in (montage.get("effects") or []):
+            if e not in effects:
+                effects.append(e)
+
+        base = {**base_params, "source_video": source_path, "duration": out_duration,
+                "caption_style": montage.get("caption_style") or "bold_yellow",
+                "effects": effects, "fx": montage.get("fx") or {}}
         return tl_lib.build_timeline(
-            source_video=source_path, duration=duration, base=base,
-            captions=captions, graphics=[], sfx=[], music=None, broll=[], video=video_clips,
+            source_video=source_path, duration=out_duration, base=base,
+            captions=captions, graphics=montage.get("graphics") or [], sfx=montage.get("sfx") or [],
+            music=montage.get("music"), broll=[], video=raw_clips,
         )
 
     @staticmethod

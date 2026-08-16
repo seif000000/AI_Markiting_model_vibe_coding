@@ -122,12 +122,38 @@ def test_keep_clips_with_no_silences_is_the_whole_file():
     assert clips == [{"src": "src.mp4", "src_start": 0.0, "src_end": 20.0}]
 
 
+def test_offset_clips_computes_output_positions_from_order():
+    clips = [{"src": "s.mp4", "src_start": 0.0, "src_end": 10.0},
+             {"src": "s.mp4", "src_start": 12.0, "src_end": 30.0}]
+    offs = VideoService._offset_clips(clips)
+    assert [(c["out_start"], c["out_end"]) for c in offs] == [(0.0, 10.0), (10.0, 28.0)]
+
+
+def test_remap_span_shifts_a_post_gap_time_and_drops_a_span_inside_the_gap():
+    offs = VideoService._offset_clips([
+        {"src": "s.mp4", "src_start": 0.0, "src_end": 10.0},
+        {"src": "s.mp4", "src_start": 12.0, "src_end": 30.0}])
+    assert VideoService._remap_span(15.0, 15.5, offs) == (13.0, 13.5)
+    assert VideoService._remap_span(10.5, 11.0, offs) is None   # inside the removed silence
+
+
 def test_build_full_timeline_video_track_has_no_trimmed_source_key():
+    # C1 regression test: words BEFORE the silence gap keep their timing (shift=0,
+    # so a bug here would slip past unnoticed); words AFTER it must land at their
+    # POST-CUT time, not their original source time. `duration` must be the sum of
+    # the kept clip lengths (28.0 = 10 + 18), not the source's 30.0.
+    words = [
+        {"word": "الاول", "start": 0.0, "end": 0.4}, {"word": "جزء", "start": 0.5, "end": 0.9},
+        {"word": "قبل", "start": 1.0, "end": 1.4}, {"word": "السكوت", "start": 1.5, "end": 2.0},
+        # after the removed silence [10.0, 12.0) — source time, well past it
+        {"word": "بعد", "start": 15.0, "end": 15.4}, {"word": "السكوت", "start": 15.5, "end": 15.9},
+        {"word": "مباشره", "start": 16.0, "end": 16.6},
+    ]
     understanding = {
         "duration": 30.0,
-        "speech": {"words": [{"word": "hi", "start": 0.0, "end": 0.5}],
-                   "segments": [{"id": 0, "start": 0.0, "end": 30.0, "text": "hi"}]},
+        "speech": {"words": words, "segments": []},
         "audio": {"silences": [{"start": 10.0, "end": 12.0}]},
+        "visual": {"scenes": [], "emotions": []},
     }
     tl = VideoService._build_full_timeline(
         understanding, "src.mp4",
@@ -136,8 +162,54 @@ def test_build_full_timeline_video_track_has_no_trimmed_source_key():
     assert "trimmed_source" not in tl["base"]
     vids = tl_lib.track(tl, "video")
     assert [(v["src_start"], v["src_end"]) for v in vids] == [(0.0, 10.0), (12.0, 30.0)]
+    assert tl["duration"] == 28.0                      # sum of kept clip lengths, not 30.0
+
     caps = tl_lib.track(tl, "caption")
-    assert caps and caps[0]["text"] == "hi"
+    assert [c["text"] for c in caps] == ["الاول جزء قبل السكوت", "بعد السكوت مباشره"]
+    assert caps[0]["start"] == 0.0 and caps[0]["end"] == 2.0        # before the gap: unshifted
+    assert caps[1]["start"] == 13.0 and caps[1]["end"] == 14.6      # after the gap: shifted -2.0
+
+
+def test_full_montage_restores_the_engine_and_remaps_its_cues():
+    """I1: the full montage is the SAME rule-based engine _execute_caption_upload's
+    auto-montage uses (keyword pops / semantic + emotion emoji / SFX / music / motion
+    FX), not a bare captioned video — and every cue it places must stay within the
+    CUT's output duration, because C1's remap dropped anything that landed inside the
+    removed silence."""
+    words, t = [], 0.0
+    for w in ["السعر", "خصم", "كبير", "جدا", "اليوم"]:
+        words.append({"word": w, "start": round(t, 2), "end": round(t + 0.4, 2)})
+        t += 0.5
+    t2 = 15.0
+    for w in ["اشتري", "دلوقتي", "قبل", "خلاص", "العرض"]:
+        words.append({"word": w, "start": round(t2, 2), "end": round(t2 + 0.4, 2)})
+        t2 += 0.5
+    understanding = {
+        "duration": 30.0,
+        "speech": {"words": words, "segments": []},
+        "audio": {"emphasis_beats": [0.5, 16.0], "silences": [{"start": 3.0, "end": 12.0}]},
+        "visual": {"scenes": [16.2], "emotions": []},
+    }
+    tl = VideoService._build_full_timeline(
+        understanding, "src.mp4",
+        {"quality": "high", "punch_in": 1.5, "grade": True, "effects": ["smart"],
+         "reframe": False, "orientation": "auto"})
+
+    graphics = tl_lib.track(tl, "graphic")
+    sfx = tl_lib.track(tl, "sfx")
+    music = tl_lib.track(tl, "music")
+    assert graphics, "expected keyword-pop/sticker cues from the restored montage engine"
+    assert sfx, "expected sfx cues from the restored montage engine"
+    assert music and music[0]["mood"] in {"calm", "neutral", "upbeat"}
+    assert tl["base"]["fx"].get("progress_bar") is True
+
+    out_duration = tl["duration"]
+    assert out_duration == pytest.approx(21.0)          # 30.0 - 9.0s removed silence
+    for g in graphics:
+        assert -1e-6 <= g["start"] <= out_duration
+        assert -1e-6 <= g["end"] <= out_duration + 0.01
+    for s in sfx:
+        assert -1e-6 <= s["start"] <= out_duration
 
 
 # ---------------------------------------------------------------------------
@@ -315,6 +387,44 @@ def test_run_source_skips_an_uncompileable_reel_but_keeps_the_full_montage(tmp_p
     assert len(jobs) == 1 and jobs[0].kind == "full"   # the bad reel plan compiled to nothing
 
 
+def test_run_source_a_non_compile_error_reel_does_not_cost_the_others(tmp_path, monkeypatch):
+    """I2: compile_plan/_chips/build_timeline can raise something other than
+    CompileError on a sufficiently malformed plan. That must still only drop the ONE
+    reel — not the full montage, not the other reels, not the source itself."""
+    from app.modules.video import plan_compiler as plan_compiler_module
+
+    real_compile = plan_compiler_module.compile_plan
+
+    def flaky_compile(plan, content_map, source_video, words, base, out_dir):
+        if plan.get("title") == "boom":
+            raise RuntimeError("simulated non-CompileError failure")
+        return real_compile(plan, content_map, source_video, words, base, out_dir)
+
+    src = tmp_path / "src.mp4"
+    src.write_bytes(b"x")
+    engine, factory = _make_session_factory()
+    four_reels = [{
+        "title": "boom" if i == 1 else f"reel {i}", "keep": [{"segment_id": 0, "reason": "hook"}],
+        "hook": {"type": "spoken", "segment_id": 0, "text": ""}, "target_seconds": 20.0,
+        "profile": "talk", "music_mood": "neutral", "caption_style": "bold_yellow",
+        "emphasis_words": [], "chip_words": [], "why": "",
+    } for i in range(4)]
+
+    async def _go():
+        await _init_db(engine)
+        _patch_pipeline(monkeypatch, factory, tmp_path, reel_plans=four_reels)
+        monkeypatch.setattr(plan_compiler_module, "compile_plan", flaky_compile)
+        source_id = await _insert_source(factory, path=str(src))
+        await VideoService.run_source(source_id)
+        return await _outputs_for(factory, source_id)
+
+    src_row, jobs = _run_with_engine(engine, _go())
+    assert src_row.status == "ready"
+    kinds = [j.kind for j in jobs]
+    assert kinds.count("full") == 1
+    assert kinds.count("reel") == 3                     # the "boom" reel was dropped, not the rest
+
+
 def test_run_source_marks_the_source_failed_on_a_missing_file(tmp_path, monkeypatch):
     engine, factory = _make_session_factory()
 
@@ -338,8 +448,37 @@ def test_run_source_ignores_a_deleted_source_id(tmp_path, monkeypatch):
         await _init_db(engine)
         _patch_pipeline(monkeypatch, factory, tmp_path)
         await VideoService.run_source("does-not-exist")  # must not raise
+        async with factory() as session:
+            jobs = list((await session.execute(select(VideoJob))).scalars().all())
+            sources = list((await session.execute(select(VideoSource))).scalars().all())
+        return jobs, sources
 
-    _run_with_engine(engine, _go())
+    jobs, sources = _run_with_engine(engine, _go())
+    assert jobs == [] and sources == []                 # a true no-op, nothing was created
+
+
+def test_run_source_preserves_submitted_params_after_understanding_overwrite(tmp_path, monkeypatch):
+    """m1: run_source overwrites source.understanding with the real artifact, which has
+    no `params` key of its own — the goal/language/base render params submit_source
+    stashed there must survive that overwrite (merged in), or a retry would silently
+    fall back to defaults."""
+    src = tmp_path / "src.mp4"
+    src.write_bytes(b"x")
+    engine, factory = _make_session_factory()
+    submitted_params = {"quality": "fast", "punch_in": 1.2, "grade": False,
+                        "effects": ["zoom"], "reframe": True, "orientation": "cw"}
+
+    async def _go():
+        await _init_db(engine)
+        _patch_pipeline(monkeypatch, factory, tmp_path)
+        source_id = await _insert_source(factory, path=str(src),
+                                         understanding={"params": submitted_params})
+        await VideoService.run_source(source_id)
+        return await _outputs_for(factory, source_id)
+
+    src_row, _jobs = _run_with_engine(engine, _go())
+    assert src_row.understanding.get("params") == submitted_params
+    assert src_row.understanding.get("layers_ok")        # the real artifact is still there too
 
 
 # ---------------------------------------------------------------------------
