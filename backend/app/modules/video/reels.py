@@ -9,6 +9,15 @@ from __future__ import annotations
 from typing import Dict, List, Optional
 
 MIN_LEN, MAX_LEN = 15.0, 60.0
+_EPS = 1e-6
+
+
+def _contained(seg: Dict, start: float, end: float) -> bool:
+    """True when `seg` lies wholly inside [start, end] (not merely overlapping it).
+    A segment straddling a window boundary must never be attributed to that window
+    — it would otherwise also qualify for the neighbouring window, silently
+    duplicating segment ids across two disjoint-looking windows."""
+    return seg["start"] >= start - _EPS and seg["end"] <= end + _EPS
 
 
 def max_reels_for(duration: float) -> int:
@@ -49,12 +58,14 @@ def _from_chapters(segs: List[Dict], chapters: List[Dict], min_len: float, max_l
         if c_end <= c_start:
             continue
         # clamp to max_len (keep the front of the chapter) then grow toward
-        # min_len if the clamped/raw chapter is still too short.
+        # min_len if the RAW/clamped chapter span itself is too short.
         start, end = c_start, min(c_end, c_start + max_len)
-        ids = [s["id"] for s in segs if s["start"] < end and s["end"] > start]
         if end - start < min_len:
             # too short as-is: grow using the segment covering the chapter as the
             # anchor, same machinery as the highlight path, capped to max_len.
+            # _grow only ever admits whole segments (it checks span before adding
+            # one), so its own segment_ids can't straddle a boundary the way a
+            # naive overlap test below would.
             in_range = [i for i, s in enumerate(segs) if s["start"] < c_end and s["end"] > c_start]
             if not in_range:
                 continue
@@ -63,10 +74,27 @@ def _from_chapters(segs: List[Dict], chapters: List[Dict], min_len: float, max_l
             if grown is None:
                 continue
             start, end, ids = grown["start"], grown["end"], grown["segment_ids"]
-        if not ids:
+        else:
+            # keep only segments fully CONTAINED in [start, end] — a segment that
+            # merely overlaps the boundary belongs to neither window, otherwise it
+            # would be attributed to this chapter AND the neighbouring one even
+            # though the two windows' own [start, end] ranges never overlap.
+            kept = [s for s in segs if _contained(s, start, end)]
+            if not kept:
+                continue
+            # re-derive the window's own bounds from what was actually kept so
+            # [start, end] and segment_ids can never disagree.
+            start, end = kept[0]["start"], kept[-1]["end"]
+            ids = [s["id"] for s in kept]
+            if end - start < min_len:
+                # containment shaved the span below min_len — e.g. the chapter's
+                # only content was segments straddling its boundaries. Produce no
+                # window rather than a lying (too-short) one.
+                continue
+        if not ids or end - start > max_len:
             continue
         score = sum(float(s.get("salience", 0.0)) for s in segs if s["id"] in ids)
-        score = score / len(ids) if ids else 0.0
+        score = score / len(ids)
         out.append({"start": round(start, 3), "end": round(end, 3), "segment_ids": ids,
                      "score": round(score, 4), "source": "chapter"})
     return out
@@ -109,5 +137,8 @@ def candidate_windows(
         accepted.append(w)
         if len(accepted) >= max_windows:
             break
+    # no-op in practice (the walk above already consumes `raw` score-descending,
+    # so `accepted` is already sorted) — kept explicit as a defensive invariant
+    # rather than relying on the walk order silently staying that way.
     accepted.sort(key=lambda w: w["score"], reverse=True)
     return accepted
