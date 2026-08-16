@@ -2,7 +2,9 @@
 
 Generates a tiny clip, feeds a canned Plan (no LLM), runs the REAL cut/concat, and
 asserts the output is a valid video whose length ≈ the kept segments and whose timeline
-survives timeline.normalize. Mirrors the production director_render path minus the LLM.
+survives timeline.normalize. Mirrors plan_compiler.compile_plan as called from
+VideoService.approve_plan (data-only; the real cut now happens lazily via
+VideoService._prepare_source at render time — not exercised here, see Task 4).
 """
 import os
 import subprocess

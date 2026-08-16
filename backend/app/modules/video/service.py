@@ -26,6 +26,7 @@ from app.domain.ports.media import WordTiming
 from app.infrastructure.models.video import VideoJob
 from app.infrastructure.repositories.video_repo import VideoJobRepository
 from app.modules.video.captioning import segment_captions
+from app.modules.video.plan_compiler import _ffmpeg_cut_concat
 from app.modules.projects.service import ProjectService
 from app.modules.video import formats as fmt
 from app.providers.llm.gateway import get_llm_gateway
@@ -272,15 +273,41 @@ class VideoService:
     ) -> VideoJob:
         """Approve (→ render the cut) or regenerate (→ propose a fresh plan) the AI
         Director's proposal. The job must already be `awaiting_plan_approval`. Mutates
-        the SAME job (the caller commits + re-runs it)."""
+        the SAME job (the caller commits + re-runs it).
+
+        Approving compiles the plan into a timeline (cut → remap → timeline recipe) —
+        pure data, no encoding — and hands off to the single `timeline_render` render
+        path; the actual cut is materialised (and cached) later, when the render job
+        runs `VideoService._prepare_source`."""
         job = await self.get_scoped(workspace_id, job_id)  # tenant check
         recipe = dict(job.recipe or {})
         if not recipe.get("plan"):
             raise BadRequestError("This job has no AI Director plan to approve.")
         if length_hint is not None:
             recipe["length_hint"] = length_hint
-        recipe["mode"] = "director_replan" if regenerate else "director_render"
-        if not regenerate:
+        if regenerate:
+            recipe["mode"] = "director_replan"
+        else:
+            from app.modules.video import plan_compiler
+            cm = recipe.get("content_map")
+            source = recipe.get("source_video")
+            if not (cm and source and os.path.exists(source)):
+                raise BadRequestError("The Director plan's source video is no longer available.")
+            gfx_dir = os.path.join(settings.storage_dir, "director", str(job_id))
+            try:
+                compiled = plan_compiler.compile_plan(
+                    recipe["plan"], cm, source, recipe.get("words_data") or [],
+                    base={"quality": recipe.get("quality", "high"),
+                          "punch_in": recipe.get("punch_in", 1.5),
+                          "grade": bool(recipe.get("grade", True)),
+                          "effects": list(recipe.get("effects") or ["smart"]),
+                          "reframe": bool(recipe.get("reframe")),
+                          "orientation": recipe.get("orientation", "auto")},
+                    out_dir=gfx_dir)
+            except plan_compiler.CompileError as exc:
+                raise BadRequestError(f"Could not approve this plan: {exc}") from exc
+            recipe["timeline"] = compiled["timeline"]
+            recipe["mode"] = "timeline_render"
             recipe["plan_approved"] = True
         job.recipe = recipe
         job.status = "pending"
@@ -316,8 +343,6 @@ class VideoService:
                     await VideoService._execute_caption_upload(session, repo, job)
                 elif mode == "timeline_render":
                     await VideoService._execute_timeline_render(session, repo, job)
-                elif mode == "director_render":
-                    await VideoService._execute_director_render(session, repo, job)
                 elif mode == "director_replan":
                     await VideoService._execute_director_replan(session, repo, job)
                 else:
@@ -842,40 +867,6 @@ class VideoService:
         return None
 
     @staticmethod
-    async def _execute_director_render(session, repo: VideoJobRepository, job: VideoJob) -> None:
-        """Compile the APPROVED Director plan (cut → remap → timeline recipe) then render via
-        the SAME timeline path. On a cut failure, fall back to the full-clip rule-based montage
-        so the user still gets a video."""
-        from app.modules.video import plan_compiler
-        recipe = job.recipe or {}
-        plan = recipe.get("plan")
-        cm = recipe.get("content_map")
-        words = recipe.get("words_data") or []
-        source = recipe.get("source_video")
-        if not (plan and cm and source and os.path.exists(source)):
-            raise BadRequestError("The Director plan or its source video is no longer available.")
-        gfx_dir = os.path.join(settings.storage_dir, "director", str(job.id))
-        await VideoService._progress(session, job, "Cutting to the plan", 20)
-        try:
-            compiled = plan_compiler.compile_plan(
-                plan, cm, source, words,
-                base={"quality": recipe.get("quality", "high"),
-                      "punch_in": recipe.get("punch_in", 1.5),
-                      "grade": bool(recipe.get("grade", True)),
-                      "effects": list(recipe.get("effects") or ["smart"]),
-                      "reframe": bool(recipe.get("reframe")),
-                      "orientation": recipe.get("orientation", "auto")},
-                out_dir=gfx_dir)
-        except plan_compiler.CompileError as exc:
-            logger.warning("director cut failed (%s); falling back to full-clip montage", exc)
-            job.recipe = {**recipe, "mode": "caption_upload", "director": False, "plan_approved": False}
-            await session.commit()
-            return await VideoService._execute_caption_upload(session, repo, job)
-        job.recipe = {**recipe, "mode": "timeline_render", "timeline": compiled["timeline"]}
-        await session.commit()
-        return await VideoService._execute_timeline_render(session, repo, job)
-
-    @staticmethod
     async def _execute_director_replan(session, repo: VideoJobRepository, job: VideoJob) -> None:
         """Regenerate the plan (fresh take / new length hint) → back to awaiting approval."""
         from app.modules.video.director import plan_edit
@@ -937,10 +928,41 @@ class VideoService:
         return None
 
     @staticmethod
+    def _prepare_source(tl: dict, cuts_dir: str) -> str:
+        """The file the render passes should read. A timeline WITH a video track is
+        materialised by cutting+concatenating its clips, cached under a hash of the
+        track so a caption-only edit never re-cuts. Legacy timelines (no video track)
+        return their source untouched."""
+        import hashlib
+        import json as _json
+
+        from app.modules.video import timeline as tl_lib
+
+        explicit = tl_lib.track(tl, "video")
+        if not explicit:
+            return str((tl.get("base") or {}).get("source_video") or "")
+        clips = tl_lib.video_clips(tl)
+        key = hashlib.sha1(
+            _json.dumps([[c["src"], c["src_start"], c["src_end"]] for c in clips],
+                        sort_keys=True).encode()).hexdigest()[:16]
+        os.makedirs(cuts_dir, exist_ok=True)
+        out_path = os.path.join(cuts_dir, f"cut_{key}.mp4")
+        if os.path.exists(out_path):
+            logger.info("cut cache hit: %s", out_path)
+            return out_path
+        ordered = [{"id": i, "src_start": c["src_start"], "src_end": c["src_end"],
+                    "out_start": c["out_start"], "out_end": c["out_end"]}
+                   for i, c in enumerate(clips)]
+        return _ffmpeg_cut_concat(ordered, clips[0]["src"], out_path)
+
+    @staticmethod
     async def _execute_timeline_render(session, repo: VideoJobRepository, job: VideoJob) -> None:
         """Render the final video FROM an edited timeline. Drives the same composer passes
         as the auto-montage — captions+framing+FX → b-roll → graphics → SFX → music — but
-        every parameter comes from the timeline the human edited, so nothing is ever lost."""
+        every parameter comes from the timeline the human edited, so nothing is ever lost.
+
+        Step 0 materialises the video track's cut list (if any) into a concrete file via
+        `_prepare_source`, cached by content hash so a caption-only edit never re-cuts."""
         from app.modules.video import timeline as tl_lib
         from app.modules.video import overlays as ov_lib
         from app.modules.video import sfx as sfx_lib
@@ -950,7 +972,12 @@ class VideoService:
         recipe = job.recipe or {}
         tl = tl_lib.normalize(recipe.get("timeline") or {})
         base = tl.get("base") or {}
-        source = base.get("source_video")
+        cuts_dir = os.path.join(settings.storage_dir, "cuts")
+        try:
+            source = VideoService._prepare_source(tl, cuts_dir)
+        except Exception as exc:  # noqa: BLE001 — a failed cut must not lose the render
+            logger.warning("cut failed (%s); rendering the full source", exc)
+            source = str(base.get("source_video") or "")
         if not source or not os.path.exists(source):
             raise BadRequestError("The source video for this timeline is no longer available.")
         video_dir = os.path.join(settings.storage_dir, "videos")
