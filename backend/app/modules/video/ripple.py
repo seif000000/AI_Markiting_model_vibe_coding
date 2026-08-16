@@ -102,11 +102,13 @@ def _remap_point(old: List[Dict], new: List[Dict], t: float) -> Optional[float]:
 def _remap_clip_span(old: List[Dict], new: List[Dict], total: float,
                       start_t: float, end_t: float) -> Optional[Tuple[float, float]]:
     """Map a clip's [start, end) through old->new. Handles the common case (both
-    ends in the same OLD piece) and the single-cut-spanning case (end lands in the
-    OLD piece immediately after start's) by checking whether that adjacency still
-    holds in NEW — only then is the raw mapped end trusted; otherwise the end is
-    re-derived from the clip's own length and clamped to the piece it now sits in,
-    so a clip can never balloon across an unrelated cut."""
+    ends in the same OLD piece) and the cut-spanning case (end lands one or more
+    OLD pieces after start's) by walking the whole chain of intervening pieces and
+    checking that every link is still adjacent in NEW — only then is the raw
+    mapped end trusted; otherwise the end is re-derived from the clip's own length
+    and clamped to the piece it now sits in, so a clip can never balloon across
+    footage that didn't stay adjacent (a single unchanged track must still map a
+    clip spanning any number of cuts back to itself exactly)."""
     hit_s = _locate_out(old, start_t)
     if hit_s is None:
         return None
@@ -126,11 +128,24 @@ def _remap_clip_span(old: List[Dict], new: List[Dict], total: float,
         old_j, old_c2 = hit_e
         if old_j == old_i:
             ne = _remap_via(old_j, old_c2, new, end_t)
-        elif old_j == old_i + 1 and new_pos is not None:
-            nxt_idx = new_pos[0] + 1
-            if nxt_idx < len(new) and _same_footage(new[nxt_idx], old_c2):
+        elif old_j > old_i and new_pos is not None:
+            # The clip spans one or more cuts (old_i .. old_j). Trust the mapped
+            # end only if EVERY intervening piece survived at the position it
+            # would need to be at for the chain to still be unbroken — i.e. new
+            # piece new_pos+1 is still old piece old_i+1, new_pos+2 is still
+            # old_i+2, and so on through old_j. Any single broken link (a
+            # reorder, a deletion, or simply running off the end of the new
+            # track) falls through to the clamp below, so a clip can never
+            # stretch across footage that didn't stay adjacent.
+            chain_ok = True
+            for step, k in enumerate(range(old_i + 1, old_j + 1), start=1):
+                nk = new_pos[0] + step
+                if nk >= len(new) or not _same_footage(new[nk], old[k]):
+                    chain_ok = False
+                    break
+            if chain_ok:
                 ne = _remap_via(old_j, old_c2, new, end_t)
-                allow_end = new[nxt_idx]["out_end"]
+                allow_end = new[new_pos[0] + (old_j - old_i)]["out_end"]
 
     if ne is None or ne <= ns or ne > allow_end + _EPS:
         ne = min(piece_end, ns + length)

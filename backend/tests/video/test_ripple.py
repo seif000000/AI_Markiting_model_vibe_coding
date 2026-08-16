@@ -154,5 +154,40 @@ def test_ripple_does_not_mutate_input_timeline():
     # nested objects (or edit them in place) even though it deep-remaps them.
     before = _tl_with_fx(THREE, {"progress_bar": True, "glitch_beats": [5.0, 15.0, 25.0]})
     snapshot = copy.deepcopy(before)
-    _ = rp.ripple(before, [THREE[1], THREE[0], THREE[2]])
+    after = rp.ripple(before, [THREE[1], THREE[0], THREE[2]])
     assert before == snapshot
+    # m2's actual defect was ALIASING, not mutation — before == snapshot alone
+    # would pass even if ripple handed back the SAME fx dict untouched; assert
+    # the returned object is a genuinely different one.
+    assert after["base"]["fx"] is not before["base"]["fx"]
+
+
+# --- fix-round-2 regression test: I1's fix only trusted a mapped end ONE piece
+# forward, so any clip spanning two-or-more cuts (common once silence-cut pieces
+# are 1-3s each) got truncated even on a completely UNCHANGED track. ---
+
+def test_multi_cut_span_survives_unchanged_track():
+    # a 20s caption spans all three THREE pieces (two internal cuts); rippling
+    # the UNCHANGED track must return it byte-for-byte identical — anything else
+    # breaks "unchanged video track ⇒ identity" for every clip longer than one
+    # silence-cut piece.
+    before = _tl(THREE, caps=[(5.0, 25.0, "long")])
+    after = rp.ripple(before, tl.track(before, "video"))
+    assert tl.track(after, "caption") == tl.track(before, "caption")
+    caps = tl.track(after, "caption")
+    assert caps[0]["start"] == 5.0
+    assert caps[0]["end"] == 25.0
+
+
+def test_multi_cut_span_clamps_sensibly_when_reordered():
+    # same 5.0-25.0 span, but the track is genuinely reordered (hook-to-front):
+    # the chain old_piece0 -> old_piece1 -> old_piece2 no longer survives intact
+    # anywhere, so the caption must clamp to what's left of the piece its start
+    # landed in — never stretch across unrelated footage.
+    before = _tl(THREE, caps=[(5.0, 25.0, "long")])
+    after = rp.ripple(before, [THREE[2], THREE[0], THREE[1]])
+    caps = tl.track(after, "caption")
+    assert [c["text"] for c in caps] == ["long"]
+    assert caps[0]["start"] == 15.0
+    assert caps[0]["end"] == 20.0
+    assert caps[0]["end"] - caps[0]["start"] <= 20.0           # never longer than the original
