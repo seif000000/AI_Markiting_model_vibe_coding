@@ -395,10 +395,10 @@ def test_run_source_a_non_compile_error_reel_does_not_cost_the_others(tmp_path, 
 
     real_compile = plan_compiler_module.compile_plan
 
-    def flaky_compile(plan, content_map, source_video, words, base, out_dir):
+    def flaky_compile(plan, content_map, source_video, words, base, out_dir, **kw):
         if plan.get("title") == "boom":
             raise RuntimeError("simulated non-CompileError failure")
-        return real_compile(plan, content_map, source_video, words, base, out_dir)
+        return real_compile(plan, content_map, source_video, words, base, out_dir, **kw)
 
     src = tmp_path / "src.mp4"
     src.write_bytes(b"x")
@@ -514,3 +514,41 @@ def test_list_outputs_orders_and_checks_tenancy(monkeypatch):
 
     outputs = _run_with_engine(engine, _go())
     assert [o.kind for o in outputs] == ["full", "reel"]
+
+
+def test_run_source_reels_carry_sfx_and_montage_polish(tmp_path, monkeypatch):
+    """The regression this whole fix exists for: a reel used to compile to a bare cut
+    + captions (`plan_compiler` hardcoded `sfx=[]`), so every reel shipped SILENT while
+    the full montage beside it had the engine's SFX. Both must carry sound now."""
+    src = tmp_path / "src.mp4"
+    src.write_bytes(b"x")
+    engine, factory = _make_session_factory()
+
+    und = _understanding()
+    # beats inside the kept segment (0-40s) -> the planner's whoosh cues
+    und["audio"]["emphasis_beats"] = [5.0, 12.0, 20.0, 31.0]
+    und["speech"]["words"] = [
+        {"word": "النتيجة", "start": 5.0, "end": 5.6},
+        {"word": "مذهلة", "start": 12.0, "end": 12.7},
+        {"word": "بسرعة", "start": 20.0, "end": 20.6},
+        {"word": "خلاص", "start": 31.0, "end": 31.5},
+    ]
+
+    async def _go():
+        await _init_db(engine)
+        _patch_pipeline(monkeypatch, factory, tmp_path, understanding=und)
+        source_id = await _insert_source(factory, path=str(src))
+        await VideoService.run_source(source_id)
+        return await _outputs_for(factory, source_id)
+
+    _src_row, jobs = _run_with_engine(engine, _go())
+    by_kind = {j.kind: j for j in jobs}
+    assert "reel" in by_kind, "the reel plan must still compile"
+
+    reel_sfx = tl_lib.track(by_kind["reel"].recipe["timeline"], "sfx")
+    assert reel_sfx, "a reel must carry the montage engine's SFX, not ship silent"
+    # every cue lands inside the reel's own (shorter) timeline, never source time
+    reel_dur = by_kind["reel"].recipe["timeline"]["base"]["duration"]
+    assert all(0.0 <= float(c["start"]) <= reel_dur for c in reel_sfx)
+    # and the full montage still has its own — the fix added, it did not move
+    assert tl_lib.track(by_kind["full"].recipe["timeline"], "sfx")

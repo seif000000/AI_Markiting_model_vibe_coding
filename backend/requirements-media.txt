@@ -19,7 +19,16 @@ opencv-python-headless  # face detection (YuNet) for 9:16 auto-reframe + auto-or
 # installed or the weights aren't present, so the rest of the app runs fine
 # without them.
 torch              # Florence-2 runtime (may already be pulled in by openai-whisper)
-transformers       # loads microsoft/Florence-2-large
+                   # For GPU: pip install "torch==2.13.0+cu126" --index-url
+                   # https://download.pytorch.org/whl/cu126  (the plain PyPI wheel is
+                   # CPU-only: Florence takes ~22 s/frame on CPU vs a fraction of that
+                   # on the GPU. Match the CUDA index to your driver.)
+transformers<5     # loads microsoft/Florence-2-large. PINNED: Florence-2 ships remote
+                   # code written for transformers 4.x. On 5.x it dies with
+                   # "'Florence2LanguageConfig' object has no attribute
+                   # 'forced_bos_token_id'" and the captioner silently returns None
+                   # (the factory swallows it), so the AI plans videos half-blind.
+                   # Verified working on 4.49.0 — 2026-08-18.
 timm               # Florence-2 vision backbone dependency
 einops             # Florence-2 attention ops dependency
 

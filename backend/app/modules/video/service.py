@@ -618,8 +618,18 @@ class VideoService:
             for i, plan in enumerate(reel_plans):
                 gfx_dir = os.path.join(settings.storage_dir, "director", str(source.id), f"reel_{i}")
                 try:
+                    # The reel gets the SAME rule-based polish the full montage ships
+                    # with — SFX, keyword pops, semantic + emotion emoji, motion FX,
+                    # music bed — planned against the source and remapped onto THIS
+                    # reel's cut (`ordered` carries the same src/out offsets
+                    # `_offset_clips` produces, so the remap rule is identical).
+                    # Without this a reel was a bare cut + captions: silent and flat.
+                    ordered = plan_compiler.ordered_segments(plan, content_map)
+                    reel_montage = (
+                        VideoService._plan_full_montage(understanding, ordered) if ordered else None)
                     compiled = plan_compiler.compile_plan(
-                        plan, content_map, source_path, words, base=dict(base_params), out_dir=gfx_dir)
+                        plan, content_map, source_path, words, base=dict(base_params),
+                        out_dir=gfx_dir, montage=reel_montage)
                 except Exception as exc:  # noqa: BLE001 — isolate this ONE reel's failure
                     logger.warning("source %s: reel %d failed to compile (%s)", source.id, i, exc)
                     continue
