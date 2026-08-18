@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,9 +23,11 @@ from app.core.errors import BadRequestError, ForbiddenError, NotFoundError
 from app.core.json_utils import extract_json
 from app.core.logging import get_logger
 from app.domain.ports.media import WordTiming
-from app.infrastructure.models.video import VideoJob
+from app.infrastructure.models.video import VideoJob, VideoSource
 from app.infrastructure.repositories.video_repo import VideoJobRepository
+from app.infrastructure.repositories.video_source_repo import VideoSourceRepository
 from app.modules.video.captioning import segment_captions
+from app.modules.video.plan_compiler import _ffmpeg_cut_concat
 from app.modules.projects.service import ProjectService
 from app.modules.video import formats as fmt
 from app.providers.llm.gateway import get_llm_gateway
@@ -91,6 +93,7 @@ class VideoService:
     def __init__(self, session: AsyncSession):
         self.session = session
         self.jobs = VideoJobRepository(session)
+        self.sources = VideoSourceRepository(session)
         self.projects = ProjectService(session)
 
     async def submit(self, workspace_id: str, project_id: str, recipe: dict) -> VideoJob:
@@ -105,11 +108,14 @@ class VideoService:
             VideoJob(workspace_id=workspace_id, project_id=project_id, status="pending", recipe=recipe)
         )
 
-    async def submit_upload(self, workspace_id: str, project_id: str, file, opts: dict) -> VideoJob:
-        """Save an uploaded video and queue a caption+effects job for it."""
+    @staticmethod
+    async def _save_video_file(file) -> str:
+        """Validate + persist an uploaded video to storage/uploads, returning its
+        on-disk path. Shared by submit_upload (single-render legacy path) and
+        submit_source (Task 10 understand-once pipeline) so both reject the same
+        formats and land the bytes the same way."""
         import uuid
 
-        await self.projects.get_scoped(workspace_id, project_id)  # tenant check
         ext = os.path.splitext(getattr(file, "filename", "") or "")[1].lower() or ".mp4"
         if ext not in (".mp4", ".mov", ".webm", ".m4v", ".avi", ".mkv"):
             raise BadRequestError("Unsupported video format. Use mp4, mov, webm, m4v, avi or mkv.")
@@ -121,6 +127,12 @@ class VideoService:
             raise BadRequestError("The uploaded file is empty.")
         with open(dest, "wb") as fh:
             fh.write(data)
+        return dest
+
+    async def submit_upload(self, workspace_id: str, project_id: str, file, opts: dict) -> VideoJob:
+        """Save an uploaded video and queue a caption+effects job for it."""
+        await self.projects.get_scoped(workspace_id, project_id)  # tenant check
+        dest = await VideoService._save_video_file(file)
         # Auto-Montage = the one-click "make it professional like the reference reel":
         # it turns on the full editor stack automatically — cut silences, punch-in
         # zoom, bold yellow captions, big keyword pops, auto SFX and a music bed — so
@@ -161,6 +173,70 @@ class VideoService:
         return await self.jobs.add(
             VideoJob(workspace_id=workspace_id, project_id=project_id, status="pending", recipe=recipe)
         )
+
+    # ---- Task 10: understand once → plan a full montage + several reels ------
+    async def submit_source(self, workspace_id: str, project_id: str, file, opts: dict) -> VideoSource:
+        """Save an uploaded video as a `VideoSource` — the ONE-cached-understanding
+        entry point. Unlike `submit_upload` this queues NO render: the caller schedules
+        `run_source` in the background, which understands the clip once and PLANS every
+        output (never renders one) — the user picks which to actually render via
+        `submit_render`. `goal`/`language`/base render params are stashed under
+        `understanding.params` so `run_source` (and later the timeline compiler) can
+        read them back before the real `understanding` artifact overwrites this
+        placeholder."""
+        await self.projects.get_scoped(workspace_id, project_id)  # tenant check
+        dest = await VideoService._save_video_file(file)
+        params = {
+            "quality": opts.get("quality", "high"),
+            "punch_in": float(opts.get("punch_in", 1.5)),
+            "grade": bool(opts.get("grade", True)),
+            "effects": [str(e) for e in (opts.get("effects") or ["smart"]) if str(e).strip()],
+            "reframe": bool(opts.get("reframe")),
+            "orientation": opts.get("orientation", "auto"),
+        }
+        source = VideoSource(
+            workspace_id=workspace_id, project_id=project_id, path=dest,
+            duration=0.0, language=opts.get("language", "ar"), goal=opts.get("goal", ""),
+            status="pending", stage="في الانتظار", progress=0,
+            understanding={"params": params},
+        )
+        return await self.sources.add(source)
+
+    async def get_source(self, workspace_id: str, source_id: str) -> VideoSource:
+        """Tenant-checked single-source fetch, e.g. for `GET /sources/{id}`."""
+        source = await self.sources.get(source_id)
+        if source is None:
+            raise NotFoundError("Video source not found.")
+        if source.workspace_id != workspace_id:
+            raise ForbiddenError("This video source belongs to another workspace.")
+        return source
+
+    async def list_outputs(self, workspace_id: str, source_id: str) -> List[VideoJob]:
+        """Every planned/rendered output for one source, tenant-checked, full montage
+        first then reels (`_order_outputs`)."""
+        from sqlalchemy import select
+
+        source = await self.get_source(workspace_id, source_id)
+        result = await self.session.execute(select(VideoJob).where(VideoJob.source_id == source.id))
+        jobs = list(result.scalars().all())
+        return VideoService._order_outputs(jobs)
+
+    @staticmethod
+    def _order_outputs(jobs: List[VideoJob]) -> List[VideoJob]:
+        """The full montage always leads the grid; reels follow in creation order."""
+        return sorted(jobs, key=lambda j: (j.kind != "full", j.created_at))
+
+    async def submit_render(self, workspace_id: str, project_id: str, job_id: str) -> VideoJob:
+        """Move a `planned` output onto the existing render path. Idempotent-safe:
+        anything not `planned` is rejected rather than silently re-rendered."""
+        job = await self.get_scoped(workspace_id, job_id)
+        if job.status != "planned":
+            raise BadRequestError("This output is not waiting to be rendered.")
+        job.status = "pending"
+        job.stage = "Queued"
+        job.progress = 0
+        job.error = None
+        return job
 
     async def list(self, workspace_id: str, project_id: str) -> List[VideoJob]:
         await self.projects.get_scoped(workspace_id, project_id)
@@ -270,23 +346,81 @@ class VideoService:
         self, workspace_id: str, project_id: str, job_id: str, *,
         length_hint: Optional[int] = None, regenerate: bool = False,
     ) -> VideoJob:
-        """Approve (→ render the cut) or regenerate (→ propose a fresh plan) the AI
-        Director's proposal. The job must already be `awaiting_plan_approval`. Mutates
-        the SAME job (the caller commits + re-runs it)."""
+        """Approve the AI Director's proposal (→ render the cut). The job must already
+        be `awaiting_plan_approval`. Mutates the SAME job (the caller commits + re-runs
+        it).
+
+        Approving compiles the plan into a timeline (cut → remap → timeline recipe) —
+        pure data, no encoding — and hands off to the single `timeline_render` render
+        path; the actual cut is materialised (and cached) later, when the render job
+        runs `VideoService._prepare_source`.
+
+        `regenerate` (propose a fresh single plan) is retired as of Task 10: the
+        `VideoSource` pipeline (`run_source`) now plans EVERY output — a full montage
+        plus several reels — up front, and `submit_render` lets the user pick which of
+        those to actually render. There is no more single mutable plan to regenerate,
+        so a caller still passing `regenerate=True` gets a clear error instead of being
+        silently routed to a `director_replan` mode this service no longer executes."""
         job = await self.get_scoped(workspace_id, job_id)  # tenant check
         recipe = dict(job.recipe or {})
         if not recipe.get("plan"):
             raise BadRequestError("This job has no AI Director plan to approve.")
+        if regenerate:
+            raise BadRequestError(
+                "إعادة اقتراح خطة واحدة اتلغت. ارفع الفيديو من جديد عشان تاخد شبكة كاملة "
+                "من المخرجات (مونتاج كامل + ريلز) تختار منها اللي يعجبك."
+            )
         if length_hint is not None:
             recipe["length_hint"] = length_hint
-        recipe["mode"] = "director_replan" if regenerate else "director_render"
-        if not regenerate:
-            recipe["plan_approved"] = True
+        recipe = VideoService._compile_approved_plan(recipe, job_id)
         job.recipe = recipe
         job.status = "pending"
         job.stage = "Queued"
         job.progress = 5
         return job
+
+    @staticmethod
+    def _compile_approved_plan(recipe: dict, job_id: str) -> dict:
+        """Compile an approved Director plan into a timeline (data only — no encoding,
+        so this is cheap enough to run inline in the `approve-plan` request). Returns
+        the recipe to persist.
+
+        The router commits and only THEN schedules `run_job` in the background, so on a
+        CompileError (e.g. the LLM's plan references segment_ids that don't exist in the
+        content map — `ordered_segments` returns [] — a real failure mode, not
+        theoretical) we don't need to run the fallback montage inline here: we just point
+        the recipe back at the ORIGINAL rule-based `caption_upload` path, exactly like
+        the pre-refactor `_execute_director_render` did, and the background job produces
+        it. The render must never be lost to a bad plan — only a data-integrity problem
+        (the plan's own source video or content map is gone) is worth failing outright,
+        since there is nothing left to fall back to."""
+        from app.modules.video import plan_compiler
+
+        recipe = dict(recipe)
+        cm = recipe.get("content_map")
+        source = recipe.get("source_video")
+        if not (cm and source and os.path.exists(source)):
+            raise BadRequestError("The Director plan's source video is no longer available.")
+        gfx_dir = os.path.join(settings.storage_dir, "director", str(job_id))
+        try:
+            compiled = plan_compiler.compile_plan(
+                recipe["plan"], cm, source, recipe.get("words_data") or [],
+                base={"quality": recipe.get("quality", "high"),
+                      "punch_in": recipe.get("punch_in", 1.5),
+                      "grade": bool(recipe.get("grade", True)),
+                      "effects": list(recipe.get("effects") or ["smart"]),
+                      "reframe": bool(recipe.get("reframe")),
+                      "orientation": recipe.get("orientation", "auto")},
+                out_dir=gfx_dir)
+        except plan_compiler.CompileError as exc:
+            logger.warning(
+                "director plan failed to compile (%s); falling back to the rule-based montage", exc)
+            recipe.update(mode="caption_upload", director=False, plan_approved=False)
+            return recipe
+        recipe["timeline"] = compiled["timeline"]
+        recipe["mode"] = "timeline_render"
+        recipe["plan_approved"] = True
+        return recipe
 
     async def autodirect(self, workspace_id: str, job_id: str) -> dict:
         """Ask the AI Director (LLM) to auto-plan sticker overlays + effects for a
@@ -316,10 +450,6 @@ class VideoService:
                     await VideoService._execute_caption_upload(session, repo, job)
                 elif mode == "timeline_render":
                     await VideoService._execute_timeline_render(session, repo, job)
-                elif mode == "director_render":
-                    await VideoService._execute_director_render(session, repo, job)
-                elif mode == "director_replan":
-                    await VideoService._execute_director_replan(session, repo, job)
                 else:
                     await VideoService._execute(session, repo, job)
             except Exception as exc:  # noqa: BLE001
@@ -331,6 +461,459 @@ class VideoService:
                     job.stage = "Failed"
                     job.error = _friendly_error(exc)
                     await session.commit()
+
+    # ---------- background job: understand once → plan every output (Task 10) --
+    @staticmethod
+    async def run_source(source_id: str) -> None:
+        """The `VideoSource` pipeline: probe → transcribe → `build_understanding` →
+        plan a full montage + up to `max_reels_for(duration)` reels → insert one
+        `planned` VideoJob per output. Renders NOTHING — `submit_render` flips a
+        chosen output to `pending` and the existing `run_job` renders it. Mirrors
+        `run_job`'s shape exactly: its own session, `_source_progress`-style
+        stage/percent commits, and the whole body wrapped so any failure leaves the
+        source `failed` with a friendly error rather than stuck `running` forever."""
+        async with AsyncSessionLocal() as session:
+            sources = VideoSourceRepository(session)
+            jobs = VideoJobRepository(session)
+            source = await sources.get(source_id)
+            if source is None:
+                return
+            source.status = "running"
+            source.stage = "بنجهز الفيديو"
+            source.progress = 3
+            await session.commit()
+            try:
+                await VideoService._run_source_pipeline(session, sources, jobs, source)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Video source %s failed", source_id)
+                await session.rollback()
+                source = await sources.get(source_id)
+                if source:
+                    source.status = "failed"
+                    source.stage = "معلش، حصلت مشكلة"
+                    source.error = _friendly_error(exc)
+                    await session.commit()
+
+    @staticmethod
+    async def _source_progress(session, source: VideoSource, stage: str, pct: int) -> None:
+        """Persist the current step + percent so the UI's poll can render a bar,
+        exactly like `_progress` does for a `VideoJob`."""
+        source.stage = stage
+        source.progress = max(0, min(100, pct))
+        await session.commit()
+
+    @staticmethod
+    async def _run_source_pipeline(
+        session, sources: VideoSourceRepository, jobs: VideoJobRepository, source: VideoSource,
+    ) -> None:
+        from app.modules.video import plan_compiler
+        from app.modules.video import reels as reels_lib
+        from app.modules.video import understanding as understanding_lib
+
+        source_path = source.path
+        if not source_path or not os.path.exists(source_path):
+            raise BadRequestError("The uploaded video could not be found on the server.")
+        params = (source.understanding or {}).get("params") or {}
+        language = source.language or "ar"
+        audio_dir = os.path.join(settings.storage_dir, "audio")
+        os.makedirs(audio_dir, exist_ok=True)
+        composer = MoviePyComposer()
+
+        # 1) probe duration — the one step that must succeed; nothing downstream can
+        # plan anything without it.
+        await VideoService._source_progress(session, source, "بنقيس مدة الفيديو", 6)
+        duration, _w, _h, _fps = await asyncio.to_thread(composer._probe_video, source_path)
+        source.duration = float(duration)
+        await session.commit()
+
+        # 2) extract audio, then Whisper-transcribe it. Both are best-effort — a clip
+        # with no clear speech (or a failed extraction) still gets an understanding
+        # artifact (silent/music-only clips are a real, supported case, not a failure).
+        #
+        # GPU budget note (RTX 3070, 8 GB, models run sequentially): WhisperTranscriber
+        # should be unloaded here before build_understanding loads the vision captioner.
+        # It has NO unload path — its model lives in a process-wide `_MODEL_CACHE` dict
+        # keyed by (backend, size, device, compute) with no eviction method, unlike
+        # FlorenceCaptioner.unload(). We do not invent one; see the Task 10 report.
+        await VideoService._source_progress(session, source, "بنسمع الكلام", 15)
+        audio_path = os.path.join(audio_dir, f"source_{source.id}.mp3")
+        try:
+            await asyncio.to_thread(composer.extract_audio, source_path, audio_path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("source %s: audio extraction failed (%s); transcribing the source file directly",
+                            source.id, exc)
+            audio_path = source_path
+        words_data: list = []
+        try:
+            words = await asyncio.to_thread(WhisperTranscriber().transcribe, audio_path, language)
+            words_data = [{"word": w.word, "start": w.start, "end": w.end} for w in words]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("source %s: transcription failed (%s); understanding continues without speech",
+                            source.id, exc)
+
+        # 3) build_understanding — the ONE cached artifact everything downstream reads
+        # (Tasks 5-6). Its own on_progress reports 0-100 over its five layers; remap
+        # that onto this pipeline's 20-70 band so the bar keeps moving smoothly.
+        async def _tick(stage: str, pct: int) -> None:
+            await VideoService._source_progress(session, source, stage, 20 + round(0.5 * pct))
+
+        understanding = await understanding_lib.build_understanding(
+            source_path, duration, words_data, language=language, audio_path=audio_path,
+            on_progress=_tick,
+        )
+        # Keep the params submit_source stashed (m1): build_understanding's return has
+        # no `params` key of its own, so without this a retry that re-reads
+        # `source.understanding.get("params")` would silently fall back to defaults.
+        understanding["params"] = params
+        source.understanding = understanding
+        await session.commit()
+
+        # 4) how many reels this clip is worth, then let the LLM (or its deterministic
+        # fallback) rank/decorate the candidate windows into finished reel plans.
+        await VideoService._source_progress(session, source, "بنشوف نطلع منه كام ريل", 75)
+        max_reels = reels_lib.max_reels_for(duration)
+        reel_plans: list = []
+        if max_reels > 0:
+            try:
+                reel_plans = await reels_lib.plan_reels(understanding, source.goal or "", max_reels, timeout=30.0)
+            except Exception as exc:  # noqa: BLE001 — plan_reels itself never raises; stay defensive anyway
+                logger.warning("source %s: plan_reels failed (%s)", source.id, exc)
+                reel_plans = []
+
+        # 5) the full montage — EVERYTHING kept, silences cut as gaps in the video
+        # track (never a physically-trimmed file, so the human editor can restore
+        # them). This must never fail to produce a job: even an understanding with
+        # zero surviving layers still yields the untouched full-length clip.
+        await VideoService._source_progress(session, source, "بنجهز المونتاج الكامل", 85)
+        base_params = {
+            "quality": params.get("quality", "high"),
+            "punch_in": float(params.get("punch_in", 1.5)),
+            "grade": bool(params.get("grade", True)),
+            "effects": list(params.get("effects") or ["smart"]),
+            "reframe": bool(params.get("reframe")),
+            "orientation": params.get("orientation", "auto"),
+        }
+        full_timeline = VideoService._build_full_timeline(understanding, source_path, base_params)
+        new_jobs: List[VideoJob] = [VideoJob(
+            workspace_id=source.workspace_id, project_id=source.project_id, source_id=source.id,
+            status="planned", stage="جاهز للرندر", progress=0, kind="full",
+            title="المونتاج الكامل", hook_text=None,
+            plan_reason="النسخة الكاملة من الفيديو، بس السكوتات اتقصت",
+            recipe={"mode": "timeline_render", "timeline": full_timeline, "language": language},
+        )]
+
+        # 6) one timeline per reel plan, compiled via the SAME plan_compiler the AI
+        # Director uses (Task 4) — a bad plan only drops that ONE reel, it never costs
+        # the user the full montage or the other reels. Catches ANY exception (I2), not
+        # just CompileError: compile_plan/_chips/build_timeline can raise other things
+        # on a sufficiently malformed plan (e.g. a KeyError/TypeError deep in _chips),
+        # and letting one of those escape to run_source's outer handler would fail the
+        # WHOLE source — discarding the full montage that already rendered successfully
+        # — instead of just dropping the one bad reel.
+        if reel_plans:
+            await VideoService._source_progress(session, source, "بنقص الريلز", 92)
+            content_map = {"duration": duration, "language": language,
+                           "segments": (understanding.get("speech") or {}).get("segments") or []}
+            words = (understanding.get("speech") or {}).get("words") or []
+            for i, plan in enumerate(reel_plans):
+                gfx_dir = os.path.join(settings.storage_dir, "director", str(source.id), f"reel_{i}")
+                try:
+                    # The reel gets the SAME rule-based polish the full montage ships
+                    # with — SFX, keyword pops, semantic + emotion emoji, motion FX,
+                    # music bed — planned against the source and remapped onto THIS
+                    # reel's cut (`ordered` carries the same src/out offsets
+                    # `_offset_clips` produces, so the remap rule is identical).
+                    # Without this a reel was a bare cut + captions: silent and flat.
+                    ordered = plan_compiler.ordered_segments(plan, content_map)
+                    reel_montage = (
+                        VideoService._plan_full_montage(understanding, ordered) if ordered else None)
+                    compiled = plan_compiler.compile_plan(
+                        plan, content_map, source_path, words, base=dict(base_params),
+                        out_dir=gfx_dir, montage=reel_montage)
+                except Exception as exc:  # noqa: BLE001 — isolate this ONE reel's failure
+                    logger.warning("source %s: reel %d failed to compile (%s)", source.id, i, exc)
+                    continue
+                new_jobs.append(VideoJob(
+                    workspace_id=source.workspace_id, project_id=source.project_id, source_id=source.id,
+                    status="planned", stage="جاهز للرندر", progress=0, kind="reel",
+                    title=plan.get("title") or f"ريل {i + 1}",
+                    hook_text=(plan.get("hook") or {}).get("text") or None,
+                    plan_reason=plan.get("why") or None,
+                    recipe={"mode": "timeline_render", "timeline": compiled["timeline"], "language": language},
+                ))
+
+        for j in new_jobs:
+            session.add(j)
+        source.status = "ready"
+        source.stage = "خلصنا! المخرجات جاهزة تتراجع"
+        source.progress = 100
+        await session.commit()
+        logger.info("source %s: %d output(s) planned (%d reel plan(s) proposed, %d compiled)",
+                    source.id, len(new_jobs), len(reel_plans), len(new_jobs) - 1)
+
+    @staticmethod
+    def _keep_clips_from_silences(source_path: str, duration: float, silences: list) -> list:
+        """The video-track clips for the full montage: the COMPLEMENT of the dead-air
+        gaps `understanding.audio.silences` records — i.e. the same windows
+        `silence.trim_silence` used to bake into a physically-cut file. Now they are
+        gaps between video-track clips instead: nothing is re-encoded here, and the
+        human editor can always drag a clip back out to restore a "removed" silence.
+        No silences (or a non-positive duration) → the untouched whole-file clip, so
+        the full montage is never missing its video track."""
+        duration = float(duration or 0.0)
+        if duration <= 0 or not source_path:
+            return []
+        gaps = sorted(
+            (
+                (max(0.0, float(s.get("start", 0.0))), min(duration, float(s.get("end", 0.0))))
+                for s in (silences or [])
+                if float(s.get("end", 0.0)) > float(s.get("start", 0.0))
+            ),
+            key=lambda g: g[0],
+        )
+        clips: List[dict] = []
+        cur = 0.0
+        for s, e in gaps:
+            if s > cur + 0.05:
+                clips.append({"src": source_path, "src_start": round(cur, 3), "src_end": round(s, 3)})
+            cur = max(cur, e)
+        if cur < duration - 0.05:
+            clips.append({"src": source_path, "src_start": round(cur, 3), "src_end": round(duration, 3)})
+        if not clips:
+            clips = [{"src": source_path, "src_start": 0.0, "src_end": round(duration, 3)}]
+        return clips
+
+    # ---- remap SOURCE-time timings onto the CUT (output) timeline ------------
+    # `_keep_clips_from_silences` builds the video track in SOURCE time (the clips'
+    # own `src_start`/`src_end`); everything ELSE the full montage places — captions,
+    # keyword pops, semantic/emotion emoji, SFX, motion-FX beats — is planned against
+    # the ORIGINAL words/beats/scenes, which are also in source time. At render time
+    # `_prepare_source` concatenates the kept clips into a shorter file, so anything
+    # still carrying a source-time stamp fires at the WRONG moment (or after the cut
+    # video has already ended). These helpers are the fix: mirrors of
+    # `plan_compiler.remap_words`'s containment/shift rule, generalised to spans,
+    # single points, and the clip list itself.
+    @staticmethod
+    def _offset_clips(clips: List[dict]) -> List[dict]:
+        """Video-track clips (`src`/`src_start`/`src_end`) with OUTPUT offsets
+        computed by accumulating clip order — the exact rule `timeline._norm_video`
+        applies at render time, computed here up front so timings can be remapped
+        onto the cut BEFORE `build_timeline` runs."""
+        out: List[dict] = []
+        off = 0.0
+        for c in clips:
+            d = float(c["src_end"]) - float(c["src_start"])
+            out.append({**c, "out_start": round(off, 3), "out_end": round(off + d, 3)})
+            off += d
+        return out
+
+    @staticmethod
+    def _remap_span(start: float, end: float, offset_clips: List[dict]):
+        """Map a [start, end] SOURCE-time span onto the cut via the one clip that
+        fully contains it — same containment rule as `plan_compiler.remap_words`. A
+        span straddling a cut boundary (i.e. partly inside a removed silence) is
+        dropped rather than guessed at. Returns (out_start, out_end) or None."""
+        for c in offset_clips:
+            if start >= c["src_start"] - 1e-6 and end <= c["src_end"] + 1e-6:
+                shift = c["out_start"] - c["src_start"]
+                return round(start + shift, 3), round(end + shift, 3)
+        return None
+
+    @staticmethod
+    def _remap_times(times: List[float], offset_clips: List[dict]) -> List[float]:
+        """Point-in-time remap (motion-FX beats: glitch/shake/blur-on-cut). Times
+        that landed inside a removed silence are dropped."""
+        out: List[float] = []
+        for t in times:
+            mapped = VideoService._remap_span(float(t), float(t), offset_clips)
+            if mapped is not None:
+                out.append(mapped[0])
+        return out
+
+    @staticmethod
+    def _remap_spans_dicts(items: List[dict], offset_clips: List[dict]) -> List[dict]:
+        """Remap a list of {..., start, end} cues (graphics/keyword pops/stickers)."""
+        out: List[dict] = []
+        for it in items:
+            mapped = VideoService._remap_span(float(it["start"]), float(it["end"]), offset_clips)
+            if mapped is None:
+                continue
+            out.append({**it, "start": mapped[0], "end": mapped[1]})
+        return out
+
+    @staticmethod
+    def _remap_points_dicts(items: List[dict], offset_clips: List[dict]) -> List[dict]:
+        """Remap a list of {..., start} point cues (SFX)."""
+        out: List[dict] = []
+        for it in items:
+            t = float(it["start"])
+            mapped = VideoService._remap_span(t, t, offset_clips)
+            if mapped is None:
+                continue
+            out.append({**it, "start": mapped[0]})
+        return out
+
+    @staticmethod
+    def _plan_full_montage(understanding: dict, offset_clips: List[dict]) -> dict:
+        """The rule-based auto-montage engine (analysis → planner → semantics →
+        vision highlights), driven ENTIRELY from the cached understanding artifact —
+        no audio/video re-decoding, no model, no network — mirroring the auto-montage
+        block `_execute_caption_upload` runs (its keyword pops, semantic + emotion
+        emoji, SFX, music bed, and motion FX), so the Task-10 pipeline produces the
+        SAME quality of "full montage" the existing upload flow already ships instead
+        of a regression to a bare captioned video (I1).
+
+        Every cue this returns is in SOURCE time until the very end, where it is
+        remapped onto the CUT timeline via `offset_clips` (C1) — a cue that lands
+        inside a removed silence is dropped, exactly like a caption word would be.
+
+        Left out on purpose — the two elements that genuinely need I/O this task's
+        tests must never touch:
+          - LLM param refinement (`director.refine_params`) — a network call to the
+            LLM gateway; the deterministic `analysis.classify` profile is used as-is.
+          - b-roll cutaways (`_fetch_broll`/`_plan_broll`) — a Pexels network fetch.
+        Everything else — keyword pops, semantic + emotion emoji stickers, SFX, the
+        music bed, and motion FX (progress bar / glitch / shake / blur-on-cut) — is
+        reconstructed here from data the understanding artifact already carries."""
+        from app.modules.video import analysis as analysis_lib
+        from app.modules.video import planner as planner_lib
+        from app.modules.video import semantics as sem_lib
+        from app.modules.video import vision as vision_lib
+
+        empty = {"effects": [], "caption_style": None, "music": None,
+                 "graphics": [], "sfx": [], "fx": {}}
+        words = (understanding.get("speech") or {}).get("words") or []
+        duration = float(understanding.get("duration") or 0.0)
+        if not words or duration <= 0 or not offset_clips:
+            return empty
+
+        beats = [float(b) for b in ((understanding.get("audio") or {}).get("emphasis_beats") or [])]
+        scenes = [float(s) for s in ((understanding.get("visual") or {}).get("scenes") or [])]
+        emotions = list((understanding.get("visual") or {}).get("emotions") or [])
+
+        # audio_path=None: no re-decode of the source's loudness envelope — classify()
+        # degrades that ONE signal to zeros and still returns a real profile from the
+        # lexical/pause/beat signals, which the understanding artifact already carries.
+        analysis = analysis_lib.classify(words, duration, audio_path=None, beats=beats)
+        profile, params = analysis["profile"], analysis["params"]
+
+        sem_cues = sem_lib.match_cues(
+            words, min_spacing=float(params.get("semantic_min_spacing", 2.2)),
+            max_cues=int(params.get("semantic_max", 8)))
+        plan = planner_lib.plan_montage(words, duration, params=params, semantic_cues=sem_cues, beats=beats)
+        highlights = vision_lib.detect_highlights(words, duration, emphasis_beats=beats, scenes=scenes)
+
+        fx: Dict = {"progress_bar": True, "progress_color": "0xFACC15"}
+        if scenes:
+            blur = VideoService._remap_times(scenes[:12], offset_clips)
+            if blur:
+                fx["blur_cuts"] = blur
+        if profile in ("hype", "promo") and highlights:
+            tops = [float(h["t"]) for h in sorted(highlights, key=lambda d: -d["score"])[:2]]
+            glitch = VideoService._remap_times(tops[:1], offset_clips)
+            shake = VideoService._remap_times(tops[:2], offset_clips)
+            if glitch:
+                fx["glitch_beats"] = glitch
+            if shake:
+                fx["shake_beats"] = shake
+
+        # keyword pops + semantic stickers (planner.py) — descriptors only (gtype/
+        # text/file/palette), the same shape plan_compiler._chips emits for a reel;
+        # the actual PNG is (re)built at RENDER time by `_resolve_graphic`, never here.
+        raw_graphics: List[dict] = []
+        for k in plan.get("keywords", []):
+            raw_graphics.append({
+                "gtype": "keyword", "text": k["text"], "palette": k.get("palette", "yellow"),
+                "start": float(k["start"]), "end": float(k["end"]),
+                "x": k.get("x", 0.5), "y": k.get("y", 0.30), "width": 0.4,
+                "scale": 1.0, "anim": k.get("anim", "pop"),
+            })
+        for s in plan.get("stickers", []):
+            raw_graphics.append({
+                "gtype": "sticker", "file": s.get("file", ""),
+                "start": float(s["start"]), "end": float(s["end"]),
+                "x": s.get("x", 0.8), "y": s.get("y", 0.4), "width": s.get("width", 0.16),
+                "scale": s.get("scale", 1.0), "anim": s.get("anim", "pop"),
+            })
+        # emotion-matched emoji reactions — straight from the cached
+        # understanding.visual.emotions (Task 6 already probed the speaker's face at
+        # the clip's highlight moments; each entry already carries its emoji id).
+        for e in emotions:
+            emoji = e.get("emoji")
+            if not emoji:
+                continue
+            t = float(e.get("t", 0.0))
+            raw_graphics.append({
+                "gtype": "sticker", "file": emoji, "start": max(0.0, t - 0.1), "end": t + 1.4,
+                "x": 0.80, "y": 0.22, "width": 0.15, "scale": 1.0, "anim": "pop",
+            })
+
+        raw_sfx = [{"file": c.get("file", ""), "start": float(c.get("start", 0.0)),
+                    "volume": float(c.get("volume", 1.0))} for c in plan.get("sfx", [])]
+
+        graphics = VideoService._remap_spans_dicts(raw_graphics, offset_clips)
+        sfx = VideoService._remap_points_dicts(raw_sfx, offset_clips)
+
+        music = None
+        if params.get("music_enabled", True):
+            music = {"mood": params.get("music_mood", "calm"),
+                     "gain_db": float(params.get("music_gain_db", -22.0)), "enabled": True}
+
+        return {"effects": plan.get("effects", []), "caption_style": params.get("caption_style"),
+                "music": music, "graphics": graphics, "sfx": sfx, "fx": fx}
+
+    @staticmethod
+    def _build_full_timeline(understanding: dict, source_path: str, base_params: dict) -> dict:
+        """The full-montage timeline straight from the cached understanding artifact:
+        a video track with the silence gaps cut out (`_keep_clips_from_silences`),
+        captions grouped from the transcript, and the rule-based montage engine's
+        cues (`_plan_full_montage`) — every one of them remapped onto the CUT's
+        output time (C1), never the source's. `duration` is the SUM of the kept
+        clips' lengths, not the source's — the cut is genuinely shorter."""
+        from app.modules.video import plan_compiler
+        from app.modules.video import timeline as tl_lib
+        from app.modules.video.captioning import group_into_phrases
+
+        src_duration = float(understanding.get("duration") or 0.0)
+        words = (understanding.get("speech") or {}).get("words") or []
+        silences = (understanding.get("audio") or {}).get("silences") or []
+        raw_clips = VideoService._keep_clips_from_silences(source_path, src_duration, silences)
+        offset_clips = VideoService._offset_clips(raw_clips)
+        out_duration = offset_clips[-1]["out_end"] if offset_clips else 0.0
+
+        # words → captions, remapped onto the cut BEFORE grouping into phrases (C1):
+        # plan_compiler.remap_words already does exactly this containment+shift, so
+        # it's reused rather than re-implemented.
+        remapped_words = plan_compiler.remap_words(words, offset_clips) if words and offset_clips else []
+        captions: List[dict] = []
+        if remapped_words:
+            wt = [WordTiming(str(w["word"]), float(w["start"]), float(w["end"])) for w in remapped_words]
+            phrases = group_into_phrases(wt, 3)
+            captions = [{"start": p["start"], "end": p["end"], "text": p["text"]} for p in phrases]
+        else:
+            # No word-level timings survived the cut — fall back to segment-level
+            # captions, each individually remapped (a segment spanning a cut boundary
+            # is dropped, same rule as everything else).
+            for seg in (understanding.get("speech") or {}).get("segments") or []:
+                mapped = VideoService._remap_span(float(seg["start"]), float(seg["end"]), offset_clips)
+                if mapped:
+                    captions.append({"start": mapped[0], "end": mapped[1], "text": seg["text"]})
+
+        montage = VideoService._plan_full_montage(understanding, offset_clips)
+
+        effects = list(base_params.get("effects") or [])
+        for e in (montage.get("effects") or []):
+            if e not in effects:
+                effects.append(e)
+
+        base = {**base_params, "source_video": source_path, "duration": out_duration,
+                "caption_style": montage.get("caption_style") or "bold_yellow",
+                "effects": effects, "fx": montage.get("fx") or {}}
+        return tl_lib.build_timeline(
+            source_video=source_path, duration=out_duration, base=base,
+            captions=captions, graphics=montage.get("graphics") or [], sfx=montage.get("sfx") or [],
+            music=montage.get("music"), broll=[], video=raw_clips,
+        )
 
     @staticmethod
     async def _fetch_broll(voiceover_text: str, job_id: str, portrait: bool, on_step=None, queries=None) -> list:
@@ -842,62 +1425,6 @@ class VideoService:
         return None
 
     @staticmethod
-    async def _execute_director_render(session, repo: VideoJobRepository, job: VideoJob) -> None:
-        """Compile the APPROVED Director plan (cut → remap → timeline recipe) then render via
-        the SAME timeline path. On a cut failure, fall back to the full-clip rule-based montage
-        so the user still gets a video."""
-        from app.modules.video import plan_compiler
-        recipe = job.recipe or {}
-        plan = recipe.get("plan")
-        cm = recipe.get("content_map")
-        words = recipe.get("words_data") or []
-        source = recipe.get("source_video")
-        if not (plan and cm and source and os.path.exists(source)):
-            raise BadRequestError("The Director plan or its source video is no longer available.")
-        gfx_dir = os.path.join(settings.storage_dir, "director", str(job.id))
-        await VideoService._progress(session, job, "Cutting to the plan", 20)
-        try:
-            compiled = plan_compiler.compile_plan(
-                plan, cm, source, words,
-                base={"quality": recipe.get("quality", "high"),
-                      "punch_in": recipe.get("punch_in", 1.5),
-                      "grade": bool(recipe.get("grade", True)),
-                      "effects": list(recipe.get("effects") or ["smart"]),
-                      "reframe": bool(recipe.get("reframe")),
-                      "orientation": recipe.get("orientation", "auto")},
-                out_dir=gfx_dir)
-        except plan_compiler.CompileError as exc:
-            logger.warning("director cut failed (%s); falling back to full-clip montage", exc)
-            job.recipe = {**recipe, "mode": "caption_upload", "director": False, "plan_approved": False}
-            await session.commit()
-            return await VideoService._execute_caption_upload(session, repo, job)
-        job.recipe = {**recipe, "mode": "timeline_render", "timeline": compiled["timeline"]}
-        await session.commit()
-        return await VideoService._execute_timeline_render(session, repo, job)
-
-    @staticmethod
-    async def _execute_director_replan(session, repo: VideoJobRepository, job: VideoJob) -> None:
-        """Regenerate the plan (fresh take / new length hint) → back to awaiting approval."""
-        from app.modules.video.director import plan_edit
-        recipe = job.recipe or {}
-        cm = recipe.get("content_map")
-        source = recipe.get("source_video")
-        plan = await plan_edit(cm, recipe.get("goal", ""), recipe.get("length_hint")) if cm else None
-        if not plan:
-            logger.info("director replan produced nothing; keeping the previous plan")
-            job.status = "awaiting_plan_approval"
-            job.stage = "Plan ready"
-            await session.commit()
-            return
-        gfx_dir = os.path.join(settings.storage_dir, "director", str(job.id))
-        preview = VideoService._director_preview(source, plan, cm, gfx_dir)
-        job.recipe = {**recipe, "mode": "caption_upload", "plan": plan, "plan_preview": preview}
-        job.status = "awaiting_plan_approval"
-        job.stage = "Plan ready"
-        job.progress = 55
-        await session.commit()
-
-    @staticmethod
     def _director_preview(source_video: str, plan: dict, content_map: dict, out_dir: str) -> dict:
         """Cheap approval preview: the kept-segment outline + one thumbnail per kept segment
         (best-effort — thumbnails degrade to [] and NEVER raise)."""
@@ -937,10 +1464,67 @@ class VideoService:
         return None
 
     @staticmethod
+    def _prepare_source(tl: dict, cuts_dir: str) -> str:
+        """The file the render passes should read. A timeline WITH a video track is
+        materialised by cutting+concatenating its clips, cached under a hash of the
+        track so a caption-only edit never re-cuts. Legacy timelines (no video track)
+        return their source untouched.
+
+        Cuts to a `.part` sidecar and only `os.replace`s it onto the real cache path on
+        success (cleaning the `.part` up on failure) — otherwise a cut killed/OOM'd mid-
+        concat would leave a truncated `cut_<hash>.mp4` that `os.path.exists` would then
+        treat as a cache hit FOREVER, feeding a corrupt file to every later render of
+        this exact cut with no way to invalidate it."""
+        import hashlib
+        import json as _json
+
+        from app.modules.video import timeline as tl_lib
+
+        explicit = tl_lib.track(tl, "video")
+        if not explicit:
+            return str((tl.get("base") or {}).get("source_video") or "")
+        clips = tl_lib.video_clips(tl)
+        key = hashlib.sha1(
+            _json.dumps([[c["src"], c["src_start"], c["src_end"]] for c in clips],
+                        sort_keys=True).encode()).hexdigest()[:16]
+        os.makedirs(cuts_dir, exist_ok=True)
+        out_path = os.path.join(cuts_dir, f"cut_{key}.mp4")
+        if os.path.exists(out_path):
+            logger.info("cut cache hit: %s", out_path)
+            return out_path
+        ordered = [{"id": i, "src_start": c["src_start"], "src_end": c["src_end"],
+                    "out_start": c["out_start"], "out_end": c["out_end"]}
+                   for i, c in enumerate(clips)]
+        part_path = out_path + ".part"
+        try:
+            _ffmpeg_cut_concat(ordered, clips[0]["src"], part_path)
+        except Exception:
+            if os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
+            raise
+        os.replace(part_path, out_path)
+        return out_path
+
+    @staticmethod
     async def _execute_timeline_render(session, repo: VideoJobRepository, job: VideoJob) -> None:
         """Render the final video FROM an edited timeline. Drives the same composer passes
         as the auto-montage — captions+framing+FX → b-roll → graphics → SFX → music — but
-        every parameter comes from the timeline the human edited, so nothing is ever lost."""
+        every parameter comes from the timeline the human edited, so nothing is ever lost.
+
+        Step 0 materialises the video track's cut list (if any) into a concrete file via
+        `_prepare_source`, cached by content hash so a caption-only edit never re-cuts.
+
+        A legacy timeline (no video track) that fails to resolve its source falls back
+        to `base.source_video` untouched — there's nothing to mismatch, it's the same
+        file either way. A timeline WITH an explicit video track that fails to cut does
+        NOT fall back to the untouched source (founder ruling, 2026-08-16): captions/
+        graphics on this timeline are timed in the CUT's output space, so rendering the
+        original would silently stack e.g. a 30s reel's captions onto the head of a
+        10-minute source — a broken video the user could actually publish. Failing the
+        job protects the user's work without shipping something wrong."""
         from app.modules.video import timeline as tl_lib
         from app.modules.video import overlays as ov_lib
         from app.modules.video import sfx as sfx_lib
@@ -950,7 +1534,19 @@ class VideoService:
         recipe = job.recipe or {}
         tl = tl_lib.normalize(recipe.get("timeline") or {})
         base = tl.get("base") or {}
-        source = base.get("source_video")
+        has_video_track = bool(tl_lib.track(tl, "video"))
+        cuts_dir = os.path.join(settings.storage_dir, "cuts")
+        try:
+            source = VideoService._prepare_source(tl, cuts_dir)
+        except Exception as exc:  # noqa: BLE001
+            if has_video_track:
+                logger.warning("cut failed for an explicit video track (%s); failing the render", exc)
+                raise BadRequestError(
+                    "معلش، إحنا بنواجه مشكلة إننا نقص الفيديو بتاعك دلوقتي. جرّب "
+                    "تاني بعد شوية، وإذا المشكلة استمرت كلّم الدعم."
+                ) from exc
+            logger.warning("cut failed (%s); rendering the full source", exc)
+            source = str(base.get("source_video") or "")
         if not source or not os.path.exists(source):
             raise BadRequestError("The source video for this timeline is no longer available.")
         video_dir = os.path.join(settings.storage_dir, "videos")

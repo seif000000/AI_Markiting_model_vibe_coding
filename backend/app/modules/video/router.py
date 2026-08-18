@@ -10,11 +10,31 @@ from app.core.security import Role
 from app.modules.auth.deps import AuthContext, get_current_context, require_role
 from app.modules.video.formats import PLATFORM_ALIASES, SUPPORTED
 from app.modules.video.schemas import (
-    ApprovePlanRequest, RecaptionRequest, TimelineRenderRequest, VideoJobOut, VideoRecipe,
+    ApprovePlanRequest, RecaptionRequest, TimelineRenderRequest, VideoJobOut, VideoOutputOut,
+    VideoRecipe, VideoSourceOut,
 )
 from app.modules.video.service import VideoService
 
 router = APIRouter(prefix="/projects/{project_id}/video", tags=["video"])
+
+
+def _source_out(source) -> VideoSourceOut:
+    """Build the wire-safe VideoSourceOut: `layers_ok` lives at
+    `understanding["layers_ok"]`, and `understanding` may be `None` (before
+    `run_source` has run) or carry a `params` key stashed by `submit_source`. We
+    never pass the raw `understanding` dict through — it is large and internal."""
+    layers_ok = (source.understanding or {}).get("layers_ok") or {}
+    return VideoSourceOut(
+        id=source.id,
+        project_id=source.project_id,
+        status=source.status,
+        stage=source.stage,
+        progress=source.progress,
+        error=source.error,
+        duration=source.duration,
+        goal=source.goal,
+        layers_ok=layers_ok,
+    )
 
 
 @router.get("/formats")
@@ -235,3 +255,84 @@ async def get_video_job(
     db: AsyncSession = Depends(get_db),
 ):
     return await VideoService(db).get_scoped(ctx.workspace_id, job_id)
+
+
+# ---- Task 11: understand once → plan every output → render on demand ------
+
+@router.post("/sources", response_model=VideoSourceOut, status_code=202)
+async def create_video_source(
+    project_id: str,
+    background: BackgroundTasks,
+    response: Response,
+    file: UploadFile = File(..., description="The source video to understand once (mp4/mov/webm/m4v/avi/mkv)"),
+    goal: str = Form("", description="One-line creative brief for the AI Director (e.g. 'promo for my course')"),
+    language: str = Form("ar"),
+    style: str = Form("modern_dark"),
+    reframe: bool = Form(False, description="Auto-crop landscape → vertical 9:16, tracking the speaker's face"),
+    orientation: str = Form("auto", description="Rotation fix: 'auto', 'none', 'cw', 'ccw', '180'"),
+    quality: str = Form("high", description="Export quality: 'high' (native res, best) or 'fast'"),
+    music: bool = Form(True, description="Add a background-music bed (auto-ducked under the voice)"),
+    ctx: AuthContext = Depends(require_role(Role.EDITOR)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Upload a source video → understand it ONCE (speech/scenes/highlights) and PLAN
+    a full montage plus several reels — nothing renders yet. Poll GET /sources/{id}
+    for progress, GET /sources/{id}/outputs for the plan, then POST
+    /jobs/{job_id}/render to render whichever ones you want."""
+    service = VideoService(db)
+    source = await service.submit_source(
+        ctx.workspace_id, project_id, file,
+        {
+            "goal": goal,
+            "language": language,
+            "style": style,
+            "reframe": reframe,
+            "orientation": orientation,
+            "quality": quality,
+            "music": music,
+        },
+    )
+    await db.commit()
+    background.add_task(VideoService.run_source, source.id)
+    response.headers["Location"] = f"/api/v1/projects/{project_id}/video/sources/{source.id}"
+    return _source_out(source)
+
+
+@router.get("/sources/{source_id}", response_model=VideoSourceOut)
+async def get_video_source(
+    project_id: str,
+    source_id: str,
+    ctx: AuthContext = Depends(get_current_context),
+    db: AsyncSession = Depends(get_db),
+):
+    source = await VideoService(db).get_source(ctx.workspace_id, source_id)
+    return _source_out(source)
+
+
+@router.get("/sources/{source_id}/outputs", response_model=List[VideoOutputOut])
+async def list_video_source_outputs(
+    project_id: str,
+    source_id: str,
+    ctx: AuthContext = Depends(get_current_context),
+    db: AsyncSession = Depends(get_db),
+):
+    return await VideoService(db).list_outputs(ctx.workspace_id, source_id)
+
+
+@router.post("/jobs/{job_id}/render", response_model=VideoJobOut, status_code=202)
+async def render_planned_output(
+    project_id: str,
+    job_id: str,
+    background: BackgroundTasks,
+    response: Response,
+    ctx: AuthContext = Depends(require_role(Role.EDITOR)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Render one output the Director planned for a source (`status == 'planned'`) →
+    202 + job id; poll GET /jobs/{id}."""
+    service = VideoService(db)
+    job = await service.submit_render(ctx.workspace_id, project_id, job_id)
+    await db.commit()
+    background.add_task(VideoService.run_job, job.id)
+    response.headers["Location"] = f"/api/v1/projects/{project_id}/video/jobs/{job.id}"
+    return job

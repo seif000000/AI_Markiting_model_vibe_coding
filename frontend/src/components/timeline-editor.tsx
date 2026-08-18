@@ -14,13 +14,13 @@
  * playback. The exported render is the exact ffmpeg output. Layer sizes use container
  * units (cqw/cqh) so they scale with the preview stage with no JS measurement.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Play, Pause, Scissors, Trash2, Undo2, Redo2, Type, Sticker,
   Music as MusicIcon, Film, Captions as CaptionsIcon, Sparkles, Download,
 } from "lucide-react";
 import {
-  api, type Timeline, type TimelineBase, type TrackKind,
+  api, sourceVideoUrl, type Timeline, type TimelineBase, type TrackKind,
   type SfxItem, type OverlayItem,
 } from "@/lib/api";
 import { Button } from "@/components/ui/button";
@@ -46,7 +46,7 @@ const ACCENT: Record<string, string> = {
   blue: "#3884FF", cyan: "#22D3EE",
 };
 
-type Clip = {
+export type Clip = {
   _uid: number;
   start?: number; end?: number;
   text?: string; gtype?: string; palette?: string; accent?: string; subtitle?: string;
@@ -54,17 +54,21 @@ type Clip = {
   x?: number; y?: number; width?: number; scale?: number; anim?: string;
   opacity?: number; rotate?: number;
   volume?: number; mood?: string; gain_db?: number; enabled?: boolean;
+  // video track (the cut list): a slice of the ORIGINAL source mapped onto a slice of
+  // the OUTPUT timeline. `reason` is the AI Director's one-line "why this stayed" note.
+  src?: string; src_start?: number; src_end?: number; out_start?: number; out_end?: number;
+  reason?: string;
 };
 type Tracks = Record<TrackKind, Clip[]>;
 type Snapshot = { base: TimelineBase; tracks: Tracks; duration: number };
 
-const KINDS: TrackKind[] = ["caption", "graphic", "sfx", "music", "broll"];
+const KINDS: TrackKind[] = ["video", "caption", "graphic", "sfx", "music", "broll"];
 const hex = (c?: string) => (c ? c.replace(/^0x/i, "#") : "#FACC15");
 const fmt = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 let UID = 1;
 
 function toTracks(tl: Timeline): Tracks {
-  const out: Tracks = { caption: [], graphic: [], sfx: [], music: [], broll: [] };
+  const out: Tracks = { video: [], caption: [], graphic: [], sfx: [], music: [], broll: [] };
   for (const t of tl.tracks || []) {
     if (!out[t.kind]) continue;
     out[t.kind] = (t.clips || []).map((c) => ({ ...(c as object), _uid: UID++ } as Clip));
@@ -82,12 +86,137 @@ function toTimeline(base: TimelineBase, tracks: Tracks, duration: number): Timel
 }
 
 const TRACK_META: Record<TrackKind, { label: string; icon: React.ReactNode; color: string }> = {
+  video: { label: "فيديو", icon: <Film className="h-3.5 w-3.5" />, color: "bg-sky-600/80" },
   caption: { label: "كابشن", icon: <CaptionsIcon className="h-3.5 w-3.5" />, color: "bg-slate-500/80" },
   graphic: { label: "جرافيك", icon: <Sparkles className="h-3.5 w-3.5" />, color: "bg-indigo-500/80" },
   sfx: { label: "مؤثرات", icon: <Sparkles className="h-3.5 w-3.5" />, color: "bg-emerald-500/80" },
   music: { label: "موسيقى", icon: <MusicIcon className="h-3.5 w-3.5" />, color: "bg-fuchsia-500/80" },
   broll: { label: "لقطات", icon: <Film className="h-3.5 w-3.5" />, color: "bg-amber-500/80" },
 };
+
+/** One SOURCE-time slice of the cut — the minimal shape `useVideoTrackPlayback` needs.
+ *  Loose/optional fields so it structurally accepts both this file's internal `Clip`
+ *  (all-optional) and `api.ts`'s `VideoClip` (all-required) without casting. */
+export interface VideoTrackClip {
+  src?: string;
+  src_start?: number;
+  src_end?: number;
+  out_start?: number;
+  out_end?: number;
+  reason?: string;
+}
+
+/** Seek-jumps a `<video>` mounted on the ORIGINAL, uncut source across a `video` track's
+ *  cut list, so it plays back as if it were the edited montage — with ZERO server-side
+ *  rendering. On every `timeupdate`, once playback reaches the active clip's `src_end`
+ *  it jumps straight to the next clip's `src_start` (skipping whatever was cut); on the
+ *  LAST clip it pauses instead of jumping past the end. `now` tracks the equivalent
+ *  position on the OUTPUT (cut) timeline — what captions/graphics/the ruler are timed
+ *  against, NOT the raw (source-time) `video.currentTime` — and `seek(outT)` jumps to an
+ *  output-time position (e.g. a ruler click), translating it back to source time.
+ *
+ *  Manual scrubbing that lands inside a removed (cut-out) gap snaps forward to the next
+ *  kept clip's start — the gap doesn't exist on the cut timeline, so there is nothing
+ *  sensible to resume from inside it. A clip shorter than one frame can never reach the
+ *  UI (the server's `_norm_video` enforces a 0.15s floor), but the boundary check is a
+ *  plain `>=` comparison with no recursion, so a degenerate zero-length clip would just
+ *  be skipped in one step rather than looped on. */
+export function useVideoTrackPlayback(
+  videoRef: React.RefObject<HTMLVideoElement | null>,
+  clips: VideoTrackClip[],
+) {
+  const idxRef = useRef(0);
+  const [now, setNow] = useState(0);
+
+  const locate = useCallback((t: number): number => {
+    const cur = clips[idxRef.current];
+    if (cur && t >= (cur.src_start ?? 0) - 0.05 && t < (cur.src_end ?? 0) + 0.05) return idxRef.current;
+    return clips.findIndex((c) => t >= (c.src_start ?? 0) - 0.05 && t < (c.src_end ?? 0) + 0.05);
+  }, [clips]);
+
+  const onSourceTime = useCallback((t: number) => {
+    if (!clips.length) return;
+    const v = videoRef.current;
+    const active = clips[idxRef.current];
+    if (active && t >= (active.src_end ?? 0) - 0.02) {
+      const nxt = clips[idxRef.current + 1];
+      if (nxt && v) { idxRef.current += 1; v.currentTime = nxt.src_start ?? 0; }
+      else v?.pause();
+      return;
+    }
+    const found = locate(t);
+    if (found !== -1) {
+      idxRef.current = found;
+      const c = clips[found];
+      setNow((c.out_start ?? 0) + Math.max(0, t - (c.src_start ?? 0)));
+      return;
+    }
+    if (v) {
+      const next = clips.findIndex((c) => (c.src_start ?? 0) >= t);
+      const idx = next === -1 ? clips.length - 1 : next;
+      idxRef.current = idx;
+      v.currentTime = clips[idx].src_start ?? 0;
+    }
+  }, [clips, locate, videoRef]);
+
+  // (Re)start at the first clip whenever the clip list itself changes (mount, or the
+  // human edits the video track) — but don't fight a scrub already inside it.
+  useEffect(() => {
+    idxRef.current = 0;
+    const v = videoRef.current;
+    if (!v || !clips.length) return;
+    const first = clips[0];
+    if (v.currentTime < (first.src_start ?? 0) || v.currentTime >= (first.src_end ?? 0)) {
+      v.currentTime = first.src_start ?? 0;
+    }
+    setNow(first.out_start ?? 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clips]);
+
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    const onTimeUpdate = () => onSourceTime(v.currentTime || 0);
+    v.addEventListener("timeupdate", onTimeUpdate);
+    return () => v.removeEventListener("timeupdate", onTimeUpdate);
+  }, [videoRef, onSourceTime]);
+
+  const seek = useCallback((outT: number) => {
+    const v = videoRef.current;
+    if (!v || !clips.length) return;
+    let i = clips.findIndex((c) => outT < (c.out_end ?? 0));
+    if (i === -1) i = clips.length - 1;
+    const c = clips[i];
+    idxRef.current = i;
+    v.currentTime = (c.src_start ?? 0) + Math.max(0, outT - (c.out_start ?? 0));
+    setNow(outT);
+  }, [clips, videoRef]);
+
+  return { now, seek, onSourceTime };
+}
+
+/** The animated caption bubble drawn over the preview — its own component so the
+ *  render-free output-card preview (`video-outputs.tsx`) draws the EXACT same layer
+ *  instead of a second, drifting copy. */
+export function CaptionBubble({ text }: { text: string }) {
+  return (
+    <div
+      className="pointer-events-none absolute left-1/2 -translate-x-1/2 animate-[pop_0.18s_ease-out]"
+      style={{ bottom: "9cqh", maxWidth: "88%" }}
+    >
+      <span
+        className="inline-block rounded-md px-[2.2cqw] py-[1cqh] text-center font-extrabold leading-tight"
+        style={{
+          background: "rgba(12,12,12,0.86)", color: "#FACC15",
+          fontSize: "5.4cqh", boxShadow: "0 0 0 0.4cqh #FACC15 inset",
+          fontFamily: "Tahoma, sans-serif",
+        }}
+      >
+        {text}
+      </span>
+    </div>
+  );
+}
 
 export function TimelineEditor({
   projectId, videoUrl, timeline, onRender, rendering,
@@ -106,8 +235,31 @@ export function TimelineEditor({
   const [tracks, setTracks] = useState<Tracks>(() => toTracks(timeline));
   const [duration, setDuration] = useState(timeline.duration || 0);
   const [sel, setSel] = useState<{ kind: TrackKind; uid: number } | null>(null);
-  const [now, setNow] = useState(0);
   const [playing, setPlaying] = useState(false);
+
+  const total = Math.max(0.1, duration || 0.1);
+
+  // The video track, or (legacy timelines with none) a synthetic whole-file clip 1:1
+  // with the output — mirrors the server's own `timeline.video_clips()` fallback, so
+  // playback for a pre-this-feature job is byte-for-byte the same as before. This is
+  // ONLY for driving playback/preview — never fed back into `tracks.video`/export.
+  const videoClips = useMemo<Clip[]>(() => (
+    tracks.video.length > 0
+      ? tracks.video
+      : base.source_video
+        ? [{ _uid: -1, src: base.source_video, src_start: 0, src_end: total, out_start: 0, out_end: total }]
+        : []
+  ), [tracks.video, base.source_video, total]);
+
+  // Only switch the preview's <video src> to the RAW original source when a REAL
+  // (non-synthetic) video track exists — i.e. a source-pipeline job with actual cuts.
+  // A legacy job (empty video track) keeps using the `videoUrl` prop exactly as before
+  // (the already-rendered file), so nothing about its preview changes.
+  const activeSrc = tracks.video.length > 0 && tracks.video[0].src
+    ? sourceVideoUrl(tracks.video[0].src)
+    : videoUrl;
+
+  const { now, seek, onSourceTime } = useVideoTrackPlayback(videoRef, videoClips);
 
   // Undo/redo kept in STATE (not refs) so the toolbar buttons' disabled state stays in
   // sync — reading a ref during render doesn't re-render. The parent remounts this editor
@@ -178,6 +330,10 @@ export function TimelineEditor({
   };
 
   // ── playback clock (rAF while playing → smooth playhead + preview) ──────────
+  // The seek-jump itself (crossing a video clip's src_end → next clip's src_start) and
+  // the base `now` (mapped onto OUTPUT time) are `useVideoTrackPlayback`'s job via its
+  // own `timeupdate` listener; this effect just adds smoother ~30fps updates while
+  // playing (rAF fires far more often than `timeupdate`) and tracks play/pause state.
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
@@ -185,15 +341,14 @@ export function TimelineEditor({
     let last = -1;
     const tick = () => {
       const t = v.currentTime || 0;
-      if (Math.abs(t - last) > 0.03) { last = t; setNow(t); }  // ~30fps, avoids over-rendering
+      if (Math.abs(t - last) > 0.03) { last = t; onSourceTime(t); }  // ~30fps, avoids over-rendering
       raf = requestAnimationFrame(tick);
     };
     const onPlay = () => { setPlaying(true); raf = requestAnimationFrame(tick); };
-    const onPause = () => { setPlaying(false); cancelAnimationFrame(raf); setNow(v.currentTime || 0); };
+    const onPause = () => { setPlaying(false); cancelAnimationFrame(raf); onSourceTime(v.currentTime || 0); };
     const onMeta = () => { if (!duration && v.duration) setDuration(v.duration); };
     v.addEventListener("play", onPlay);
     v.addEventListener("pause", onPause);
-    v.addEventListener("timeupdate", () => setNow(v.currentTime || 0));
     v.addEventListener("loadedmetadata", onMeta);
     return () => {
       cancelAnimationFrame(raf);
@@ -201,10 +356,8 @@ export function TimelineEditor({
       v.removeEventListener("pause", onPause);
       v.removeEventListener("loadedmetadata", onMeta);
     };
-  }, [duration]);
+  }, [duration, onSourceTime]);
 
-  const total = Math.max(0.1, duration || 0.1);
-  const seek = (t: number) => { const v = videoRef.current; if (v) { v.currentTime = Math.max(0, Math.min(total, t)); setNow(v.currentTime); } };
   const togglePlay = () => { const v = videoRef.current; if (!v) return; if (v.paused) v.play().catch(() => {}); else v.pause(); };
 
   // keyboard: space = play/pause, Delete = remove selected, Ctrl+Z = undo/redo. A ref
@@ -315,7 +468,7 @@ export function TimelineEditor({
           >
             <video
               ref={videoRef}
-              src={videoUrl}
+              src={activeSrc}
               playsInline
               preload="metadata"
               className="absolute inset-0 h-full w-full object-cover"
@@ -333,24 +486,7 @@ export function TimelineEditor({
             ))}
 
             {/* caption */}
-            {activeCaption?.text && (
-              <div
-                key={activeCaption._uid}
-                className="pointer-events-none absolute left-1/2 -translate-x-1/2 animate-[pop_0.18s_ease-out]"
-                style={{ bottom: "9cqh", maxWidth: "88%" }}
-              >
-                <span
-                  className="inline-block rounded-md px-[2.2cqw] py-[1cqh] text-center font-extrabold leading-tight"
-                  style={{
-                    background: "rgba(12,12,12,0.86)", color: "#FACC15",
-                    fontSize: "5.4cqh", boxShadow: "0 0 0 0.4cqh #FACC15 inset",
-                    fontFamily: "Tahoma, sans-serif",
-                  }}
-                >
-                  {activeCaption.text}
-                </span>
-              </div>
-            )}
+            {activeCaption?.text && <CaptionBubble key={activeCaption._uid} text={activeCaption.text} />}
 
             {/* progress bar */}
             {base.fx?.progress_bar && (
@@ -402,34 +538,40 @@ export function TimelineEditor({
           </div>
         </div>
 
-        {/* base video lane (not movable) */}
-        <Lane label="فيديو" icon={<Film className="h-3.5 w-3.5" />} now={now} total={total}>
-          <div className="absolute inset-y-1 left-0 right-0 flex items-center rounded bg-sky-600/40 px-2 text-[10px] text-white">
-            الفيديو الأساسي {base.grade ? "• متدرّج" : ""} {punch > 1 ? `• زوم ${punch}×` : ""}
-          </div>
-        </Lane>
-
         {KINDS.map((kind) => (
           <Lane key={kind} label={TRACK_META[kind].label} icon={TRACK_META[kind].icon} now={now} total={total}>
             {tracks[kind].map((c) => {
-              const isPoint = c.end == null;
-              const startPct = ((c.start ?? 0) / total) * 100;
-              const widthPct = isPoint ? 0 : Math.max(1.2, (((c.end ?? 0) - (c.start ?? 0)) / total) * 100);
+              // The video track is the cut list: its clips are positioned by OUTPUT
+              // offset (out_start/out_end), not start/end, and — unlike every other
+              // track — aren't drag-move/resize-able here (re-cutting is a bigger,
+              // separate feature); a click just selects it so the inspector can show
+              // where in the ORIGINAL file it came from.
+              const isVideo = kind === "video";
+              const cStart = isVideo ? (c.out_start ?? 0) : (c.start ?? 0);
+              const cEnd = isVideo ? c.out_end : c.end;
+              const isPoint = !isVideo && cEnd == null;
+              const startPct = (cStart / total) * 100;
+              const widthPct = isPoint ? 0 : Math.max(1.2, (((cEnd ?? 0) - cStart) / total) * 100);
               const selected = sel?.kind === kind && sel.uid === c._uid;
               return (
                 <div
                   key={c._uid}
-                  onPointerDown={(e) => { setSel({ kind, uid: c._uid }); drag(e, (t) => moveClip(kind, c._uid, t)); }}
+                  onPointerDown={(e) => {
+                    setSel({ kind, uid: c._uid });
+                    if (isVideo) e.stopPropagation();
+                    else drag(e, (t) => moveClip(kind, c._uid, t));
+                  }}
                   title={clipLabel(kind, c)}
                   className={cn(
-                    "group absolute bottom-1 top-1 flex cursor-grab items-center rounded px-1 text-[9px] text-white active:cursor-grabbing",
+                    "group absolute bottom-1 top-1 flex items-center rounded px-1 text-[9px] text-white",
+                    isVideo ? "cursor-pointer" : "cursor-grab active:cursor-grabbing",
                     TRACK_META[kind].color, selected && "ring-2 ring-white",
                   )}
                   style={isPoint
                     ? { left: `calc(${startPct}% - 7px)`, width: 14 }
                     : { left: `${startPct}%`, width: `${widthPct}%` }}
                 >
-                  {!isPoint && (
+                  {!isPoint && !isVideo && (
                     <>
                       <span onPointerDown={(e) => { e.stopPropagation(); setSel({ kind, uid: c._uid }); drag(e, (t) => resizeClip(kind, c._uid, "start", t)); }}
                         className="absolute left-0 top-0 h-full w-1.5 cursor-ew-resize bg-white/50 opacity-0 group-hover:opacity-100" />
@@ -459,8 +601,11 @@ export function TimelineEditor({
   );
 }
 
-// ── preview graphic (keyword / sticker / motion GFX) ──
-function PreviewGraphic({ c }: { c: Clip }) {
+// ── preview graphic (keyword / sticker / motion GFX) ── exported so the render-free
+// output-card preview (`video-outputs.tsx`) draws graphics with the SAME component;
+// `_uid` is dropped from the prop type since a raw `GraphicClip` off the wire (no
+// editor `_uid` tag yet) is a valid caller too. ──
+export function PreviewGraphic({ c }: { c: Omit<Clip, "_uid"> }) {
   const style: React.CSSProperties = {
     position: "absolute",
     left: `${(c.x ?? 0.5) * 100}%`,
@@ -566,6 +711,26 @@ function Inspector({
             <p className="text-xs font-semibold text-fg">{inspectorTitle(kind, clip)}</p>
             <button onClick={onDelete} className="text-bad hover:opacity-80"><Trash2 className="h-4 w-4" /></button>
           </div>
+
+          {kind === "video" && (
+            <>
+              <div className="grid grid-cols-2 gap-2">
+                <Field label="بداية المصدر (ث)">
+                  <p className="w-full rounded-md border border-border bg-bg px-2 py-1 text-sm tabular-nums text-fg-muted">
+                    {num(clip.src_start).toFixed(2)}
+                  </p>
+                </Field>
+                <Field label="نهاية المصدر (ث)">
+                  <p className="w-full rounded-md border border-border bg-bg px-2 py-1 text-sm tabular-nums text-fg-muted">
+                    {num(clip.src_end).toFixed(2)}
+                  </p>
+                </Field>
+              </div>
+              <p className="text-[11px] leading-relaxed text-fg-faint">
+                {clip.reason || "جزء من الفيديو الأصلي — احذفه لو مش عايزه في القصة."}
+              </p>
+            </>
+          )}
 
           {(clip.text != null || kind === "caption" || clip.gtype === "keyword" || clip.gtype === "lower_third" || clip.gtype === "callout" || clip.gtype === "chip") && (
             <Field label="النص">
@@ -701,6 +866,7 @@ function Toggle({ label, checked, onChange }: { label: string; checked: boolean;
 const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
 const round = (v: number) => Math.round(v * 100) / 100;
 function inspectorTitle(kind: TrackKind | null, c: Clip): string {
+  if (kind === "video") return "🎬 قصة الفيديو";
   if (kind === "caption") return "✏️ كابشن";
   if (kind === "sfx") return "🔊 مؤثر صوتي";
   if (kind === "music") return "🎵 موسيقى";
@@ -709,6 +875,7 @@ function inspectorTitle(kind: TrackKind | null, c: Clip): string {
   return t[c.gtype || ""] || "عنصر";
 }
 function clipLabel(kind: TrackKind, c: Clip): string {
+  if (kind === "video") return c.reason || "لقطة";
   if (kind === "caption") return c.text || "كابشن";
   if (kind === "graphic") return c.gtype === "sticker" ? emojiFor(c.file) : (c.text || c.gtype || "جرافيك");
   if (kind === "sfx") return c.file || "صوت";

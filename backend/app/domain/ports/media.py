@@ -32,3 +32,18 @@ class Transcriber(Protocol):
     def transcribe(self, audio_path: str, language: str = "ar") -> List[WordTiming]:
         """Return word-level timestamps for the audio (drives caption timing)."""
         ...
+
+
+@runtime_checkable
+class VisionCaptioner(Protocol):
+    """Describes WHAT IS ON SCREEN at sampled times — the perception layer the
+    audio-only pipeline lacks. Adapters are best-effort and must never raise."""
+    name: str
+
+    def caption_frames(self, video_path: str, times: List[float]) -> List[dict]:
+        """[{t, caption, objects}] for each sampled time; may return fewer than asked."""
+        ...
+
+    def unload(self) -> None:
+        """Free GPU memory. The 8 GB budget requires models run sequentially."""
+        ...

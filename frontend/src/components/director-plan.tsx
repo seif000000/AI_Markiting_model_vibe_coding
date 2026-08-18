@@ -125,14 +125,6 @@ export function DirectorPlan({
         >
           {busy ? "…" : "اعتمد وارندر 🎬"}
         </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => act(true)}
-          className="rounded-lg border border-border px-4 py-2 text-sm text-fg-muted hover:text-fg disabled:opacity-50"
-        >
-          خطّة تانية 🔁
-        </button>
       </div>
     </div>
   );

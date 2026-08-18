@@ -129,6 +129,11 @@ _DEV_COLUMNS = {
     "video_jobs": [
         ("progress", "INTEGER NOT NULL DEFAULT 0"),
         ("stage", "VARCHAR(60)"),
+        ("source_id", "VARCHAR(36)"),
+        ("kind", "VARCHAR(10) NOT NULL DEFAULT 'manual'"),
+        ("hook_text", "TEXT"),
+        ("title", "VARCHAR(200)"),
+        ("plan_reason", "TEXT"),
     ],
 }
 

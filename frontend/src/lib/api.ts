@@ -193,7 +193,7 @@ export interface VideoOutput {
 export interface VideoJob {
   id: string;
   project_id: string;
-  status: "pending" | "running" | "completed" | "failed" | "awaiting_plan_approval";
+  status: "pending" | "running" | "completed" | "failed" | "awaiting_plan_approval" | "planned";
   progress: number;
   stage: string | null;
   error: string | null;
@@ -268,7 +268,7 @@ export const OVERLAY_ANIMATIONS = [
 
 // ── Editable montage TIMELINE — the single source of truth the engine fills and the
 //    human editor tweaks. POST render-timeline renders it losslessly. ──
-export type TrackKind = "caption" | "graphic" | "sfx" | "music" | "broll";
+export type TrackKind = "video" | "caption" | "graphic" | "sfx" | "music" | "broll";
 export type GraphicType =
   | "keyword" | "sticker" | "lower_third" | "callout" | "arrow" | "circle" | "chip";
 
@@ -291,6 +291,18 @@ export interface TimelineBase {
   caption_style?: string;
   fx?: TimelineFx;
 }
+/** One slice of the ORIGINAL source file mapped onto a slice of the OUTPUT (cut)
+ *  timeline — the video track's cut list. `out_start`/`out_end` are always recomputed
+ *  from clip order server-side; `reason` is the AI Director's one-line "why this bit
+ *  stayed in" note, shown as the clip's label. */
+export interface VideoClip {
+  src: string;
+  src_start: number;
+  src_end: number;
+  out_start: number;
+  out_end: number;
+  reason?: string;
+}
 export interface CaptionClip { start: number; end: number; text: string }
 export interface GraphicClip {
   gtype: GraphicType;
@@ -303,7 +315,7 @@ export interface GraphicClip {
 export interface SfxClip { start: number; volume: number; file?: string; path?: string }
 export interface MusicClip { mood: string; gain_db: number; enabled: boolean; path?: string }
 export interface BrollClip { start: number; end: number; path: string }
-export type TimelineClip = CaptionClip | GraphicClip | SfxClip | MusicClip | BrollClip;
+export type TimelineClip = VideoClip | CaptionClip | GraphicClip | SfxClip | MusicClip | BrollClip;
 export interface TimelineTrack { kind: TrackKind; clips: TimelineClip[] }
 export interface Timeline {
   version: number;
@@ -320,6 +332,49 @@ export interface VideoRecipe {
   captions: { enabled: boolean; words_per_phrase: number; style: string };
   formats: string[];
   fps: number;
+}
+
+// ---------- Video sources — understand once, plan a full montage + several reels ----------
+/** One uploaded source video, understood ONCE. `status` only ever moves
+ * pending → running → ready | failed; while `running`, `stage` is the free-text
+ * Egyptian-Arabic step the pipeline is on (too granular/technical to show verbatim —
+ * the UI maps `progress` onto a friendlier 4-phase ladder instead). */
+export interface VideoSource {
+  id: string;
+  project_id: string;
+  status: "pending" | "running" | "ready" | "failed";
+  stage: string | null;
+  progress: number;
+  error: string | null;
+  duration: number;
+  goal: string;
+  layers_ok: Record<string, boolean>;
+}
+
+/** One planned (or already-rendered) output for a source — the full montage or one
+ * reel. Fresh off the plan its `status` is `"planned"` and `recipe.timeline` is the
+ * render-free-previewable cut; `POST /jobs/{id}/render` flips it onto the normal
+ * VideoJob lifecycle (pending → running → completed/failed). */
+export interface SourceOutput extends VideoJob {
+  kind: "full" | "reel" | "manual";
+  title: string | null;
+  hook_text: string | null;
+  plan_reason: string | null;
+}
+
+// Backend stores `timeline.base.source_video` (and each video-track clip's `src`) as a
+// RAW on-disk path — e.g. "storage/uploads/xxx.mp4", or "storage\\uploads\\xxx.mp4" on
+// Windows — never a URL, unlike rendered job outputs which the server already converts
+// via its own `_media_url()`. The static /media mount serves everything under the
+// server's storage_dir at that prefix, so mirror that conversion here: normalize
+// slashes, drop everything up to and including the "storage/" segment (the default —
+// and in this codebase, the only — storage_dir name), and rebuild the /media/... URL.
+export function sourceVideoUrl(rawPath: string): string {
+  const norm = (rawPath || "").replace(/\\/g, "/");
+  const marker = "storage/";
+  const i = norm.indexOf(marker);
+  const rel = i >= 0 ? norm.slice(i + marker.length) : norm.replace(/^\/+/, "");
+  return mediaUrl(`/media/${rel}`);
 }
 
 export interface SocialPost {
@@ -549,6 +604,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+
+  // video sources: upload once → understand once → plan a full montage + several
+  // reels, all render-free until the user picks which ones to actually render.
+  createSource: (projectId: string, form: FormData) =>
+    request<VideoSource>(`/projects/${projectId}/video/sources`, { method: "POST", body: form }),
+  getSource: (projectId: string, sourceId: string) =>
+    request<VideoSource>(`/projects/${projectId}/video/sources/${sourceId}`),
+  listOutputs: (projectId: string, sourceId: string) =>
+    request<SourceOutput[]>(`/projects/${projectId}/video/sources/${sourceId}/outputs`),
+  renderOutput: (projectId: string, jobId: string) =>
+    request<VideoJob>(`/projects/${projectId}/video/jobs/${jobId}/render`, { method: "POST" }),
 
   // continuous SEO/GEO engine (autopilot)
   getSeoEngineConfig: (projectId: string) =>

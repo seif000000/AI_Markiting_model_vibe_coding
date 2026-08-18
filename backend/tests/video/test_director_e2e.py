@@ -2,7 +2,9 @@
 
 Generates a tiny clip, feeds a canned Plan (no LLM), runs the REAL cut/concat, and
 asserts the output is a valid video whose length ≈ the kept segments and whose timeline
-survives timeline.normalize. Mirrors the production director_render path minus the LLM.
+survives timeline.normalize. Mirrors plan_compiler.compile_plan as called from
+VideoService.approve_plan (data-only; the real cut now happens lazily via
+VideoService._prepare_source at render time — not exercised here, see Task 4).
 """
 import os
 import subprocess
@@ -55,13 +57,20 @@ def test_director_cut_compile_timeline(tmp_path):
 
     out = plan_compiler.compile_plan(plan, cm, src, words,
                                      base={"quality": "fast"}, out_dir=str(tmp_path))
-    assert os.path.exists(out["cut_video"])
-    dur = _probe_duration(out["cut_video"])
-    assert abs(dur - 8.0) < 1.2, f"cut duration {dur} not ~8s"           # 2 kept * 4s
+    assert "cut_video" not in out   # the cut is data on the video track now, nothing is encoded
+    # the video track's src stays the ORIGINAL (real, ffmpeg-probable) source file,
+    # sliced hook-first: seg2 (8.0-12.0) then seg0 (0.0-4.0) → 8s total
+    vids = tl_lib.track(out["timeline"], "video")
+    assert [(v["src"], v["src_start"], v["src_end"]) for v in vids] == \
+        [(src, 8.0, 12.0), (src, 0.0, 4.0)]
+    assert out["timeline"]["duration"] == 8.0
+    # sanity: the ORIGINAL file really does contain those slices (real ffmpeg probe)
+    src_dur = _probe_duration(src)
+    assert src_dur >= 12.0 - 0.5
     # hook-first remap: النتيجة (seg2 → out ~1.0s) comes before مقدمة (seg0 → out ~5.0s)
     assert [w["word"] for w in out["words"][:3]] == ["النتيجة", "القوية", "مقدمة"]
-    # the compiled timeline survives normalization without losing the base clip
+    # the compiled timeline survives normalization without losing the ORIGINAL source
     norm = tl_lib.normalize(out["timeline"])
-    assert (norm.get("base") or {}).get("source_video") == out["cut_video"]
+    assert (norm.get("base") or {}).get("source_video") == src
     chips = [g for t in norm["tracks"] if t["kind"] == "graphic" for g in t["clips"]]
     assert any(g.get("text") == "النتيجة" for g in chips)

@@ -174,6 +174,51 @@ try {
     if ($hw) { $hw -split "`n" | ForEach-Object { if ($_.Trim()) { Write-Ok $_.Trim() } } }
 } catch { Write-Warn2 "Could not detect the GPU - the app will run and pick the best option automatically." }
 
+# -- 3b. Local AI brain (Ollama) ---------------------------------------------
+# The LLM primary is Ollama (backend\.env DEFAULT_LLM_PROVIDER), so if it is not
+# running the app has NO working AI at all - reels get planned as zero, exactly the
+# outage of 2026-08-17. Start it here, from inside the project, with its models
+# pinned to backend\models\ollama so nothing lands on the (full) C: drive.
+# See docs\LOCAL_LLM_OLLAMA.md.
+$ollamaExe = "$root\runtime\ollama\ollama.exe"
+if (Test-Path $ollamaExe) {
+    Write-Step "Starting the local AI brain (Ollama)"
+    $env:OLLAMA_MODELS = "$root\backend\models\ollama"
+    $env:HF_HOME       = "$root\backend\models\hf"
+    $alreadyUp = $false
+    try {
+        Invoke-WebRequest -Uri "http://localhost:11434/api/tags" -TimeoutSec 3 -UseBasicParsing | Out-Null
+        $alreadyUp = $true
+    } catch {}
+    if ($alreadyUp) {
+        Write-Ok "Ollama is already running"
+    } else {
+        $ol = Start-Process -FilePath $ollamaExe -ArgumentList @("serve") `
+            -WorkingDirectory "$root" `
+            -RedirectStandardOutput "$logs\ollama.out.log" -RedirectStandardError "$logs\ollama.err.log" `
+            -NoNewWindow -PassThru
+        $procs += $ol
+        if (Wait-Url "http://localhost:11434/api/tags" 60) {
+            Write-Ok "Ollama is up (models: $root\backend\models\ollama)"
+        } else {
+            Write-Warn2 "Ollama did not come up - AI features will fail until it does."
+        }
+    }
+    # The model the app is configured to use must actually be present.
+    try {
+        $tags = (Invoke-WebRequest -Uri "http://localhost:11434/api/tags" -TimeoutSec 5 -UseBasicParsing).Content
+        $want = (Select-String -Path "$root\backend\.env" -Pattern '^OLLAMA_MODEL=(.+)$' |
+                 Select-Object -First 1).Matches.Groups[1].Value.Trim()
+        if ($want -and ($tags -notlike "*$want*")) {
+            Write-Step "First run: downloading the AI model ($want) - this is a one-time ~5 GB download"
+            & $ollamaExe pull $want
+        }
+        if ($want) { Write-Ok "AI model ready: $want" }
+    } catch { Write-Warn2 "Could not verify the AI model - the app will report it if missing." }
+} else {
+    Write-Warn2 "Local AI (runtime\ollama) not installed - the app will fall back to the cloud provider."
+}
+
 # -- 4. Frontend deps + production build -------------------------------------
 if (-not $SkipInstall -and -not (Test-Path "$root\frontend\node_modules")) {
     Write-Step "Installing frontend packages (npm install)"
